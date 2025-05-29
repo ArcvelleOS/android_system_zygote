@@ -20,23 +20,19 @@
 
 use anyhow::Result;
 use clap::Parser;
-use log::info;
 
-use zygote::{config::Config, file_descriptors::FileDescriptorRegistry, server::Server};
+use zygote::{config, server};
 
 fn main() -> Result<()> {
-    // Planning List:
-    //
-    // * Parse arguments
-    // * Initialize Zygote process state
-    // * Preload libraries for species
-    // * Initialize process for species
-    // * Enter server loop
-    //   * Clean up after children
-    //   * Spawn new process
-    //   * ...
+    if let Some(thunk) = run_server() {
+        thunk()
+    }
 
-    let config = Config::parse();
+    Ok(())
+}
+
+fn run_server() -> Option<impl FnOnce()> {
+    let config = config::Server::parse();
 
     logger::init(
         logger::Config::default()
@@ -44,11 +40,6 @@ fn main() -> Result<()> {
             .with_max_level(config.log_level),
     );
 
-    let _server = Server::new(&config);
-
-    FileDescriptorRegistry::scan();
-
-    info!("Selected species: {}", config.species.name());
-
-    Ok(())
+    let mut server = server::Server::new(&config);
+    server.serve()
 }

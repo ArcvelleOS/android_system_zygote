@@ -13,8 +13,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Command line interface tool for issuing commands to a Zygote
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+}
 
-fn main() {
-    println!("Hello from the Zygote command line interface");
+rust_library {
+    name: "libmemmark",
+    crate_name: "memmark",
+    host_supported: true,
+    edition: "2021",
+    srcs: [
+        "src/lib.rs",
+    ],
+    shared: {
+        enabled: true,
+        srcs: [
+            "src/lib.rs",
+        ],
+    },
 }
