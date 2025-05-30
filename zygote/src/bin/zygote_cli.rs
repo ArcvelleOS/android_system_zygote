@@ -15,22 +15,22 @@
 
 //! Command line interface tool for issuing commands to a Zygote
 
-use anyhow::bail;
+use anyhow::{bail, Context};
 use clap::Parser;
-use flatbuffers::FlatBufferBuilder;
-use log::error;
 
-use zygote::{config, messages, sys};
+use zygote::{config, messages::build_message, sys};
 
 fn main() -> anyhow::Result<()> {
     let config = config::Cli::parse();
 
     logger::init(
-        logger::Config::default().with_tag_on_device("zyogte_cli").with_max_level(config.log_level),
+        logger::Config::default().with_tag_on_device("zygote_cli").with_max_level(config.log_level),
     );
 
-    let socket_path = std::path::Path::new(&config.socket);
+    let finished_builder = build_message(&config.command_name, &config.command_args)
+        .context("Invalid message type or arguments.")?;
 
+    let socket_path = std::path::Path::new(&config.socket);
     let client_socket = if socket_path.exists() {
         let client_socket = sys::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0)?;
         let socket_addr =
@@ -43,59 +43,8 @@ fn main() -> anyhow::Result<()> {
         bail!("Zygote server socket path does not exist");
     };
 
-    let mut builder = FlatBufferBuilder::with_capacity(1024);
+    sys::sendmsg(client_socket, finished_builder.finished_data())?;
+    sys::close(client_socket)?;
 
-    if let Some(msg_args) = build_message_args(config, &mut builder) {
-        let message = messages::Message::create(&mut builder, &msg_args);
-        builder.finish(message, None);
-
-        sys::sendmsg(client_socket, builder.finished_data())?;
-        sys::close(client_socket)?;
-
-        Ok(())
-    } else {
-        bail!("Invalid message type or arguments.")
-    }
-}
-
-fn build_message_args(
-    config: config::Cli,
-    builder: &mut FlatBufferBuilder<'_>,
-) -> Option<messages::MessageArgs> {
-    match config.command_name.as_str() {
-        "exit" => Some(messages::MessageArgs {
-            command: Some(messages::Exit::create(builder, &messages::ExitArgs {}).as_union_value()),
-            command_type: messages::Command::Exit,
-        }),
-        "spawn" => {
-            if config.command_args.len() == 1 {
-                let packed_name = builder.create_string(config.command_args[0].as_str());
-
-                Some(messages::MessageArgs {
-                    command: Some(
-                        messages::Spawn::create(
-                            builder,
-                            &messages::SpawnArgs { name: Some(packed_name) },
-                        )
-                        .as_union_value(),
-                    ),
-                    command_type: messages::Command::Spawn,
-                })
-            } else {
-                error!(
-                    "Invalid number of arguments for spawn command: {}",
-                    config.command_args.len()
-                );
-                None
-            }
-        }
-        "stat" => Some(messages::MessageArgs {
-            command: Some(messages::Stat::create(builder, &messages::StatArgs {}).as_union_value()),
-            command_type: messages::Command::Stat,
-        }),
-        invalid => {
-            println!("Invalid command received: {}", invalid);
-            None
-        }
-    }
+    Ok(())
 }
