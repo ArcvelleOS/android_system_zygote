@@ -33,6 +33,18 @@ use zerocopy::FromBytes;
 #[cfg(target_os = "android")]
 use crate::libc_fill;
 
+/// Platform-dependent type alias for use with [`libc::getpriority`] and
+/// [`libc::setpriority`].
+#[allow(non_camel_case_types)]
+#[cfg(not(target_os = "android"))]
+pub type which_t = core::ffi::c_uint;
+
+/// Platform-dependent type alias for use with [`libc::getpriority`] and
+/// [`libc::setpriority`].
+#[allow(non_camel_case_types)]
+#[cfg(target_os = "android")]
+pub type which_t = c_int;
+
 /// Number of bytes to allocate for string buffers.  The value 512 was selected
 /// because it was large enough to fit all strings that were observed during
 /// testing.  Testing should be performed to see if a smaller value can be
@@ -109,6 +121,21 @@ pub(crate) fn errno() -> Errno {
         #[cfg(target_os = "android")]
         // SAFETY: Reads from the thread's errno address should never fail
         code: unsafe { *libc::__errno() },
+    }
+}
+
+/// Write 0 to the `errno` `libc` global
+fn errno_clear() {
+    #[cfg(not(target_os = "android"))]
+    // SAFETY: Writes to the thread's errno address should never fail
+    unsafe {
+        *libc::__errno_location() = 0
+    }
+
+    #[cfg(target_os = "android")]
+    // SAFETY: Writes to the thread's errno address should never fail
+    unsafe {
+        *libc::__errno() = 0
     }
 }
 
@@ -403,6 +430,57 @@ pub fn read_exact<T: LibcFromBytes>(fd: RawFd) -> LibcResult<T> {
     })
 }
 
+pub(crate) struct EffectiveIdContext {
+    ruid: libc::uid_t,
+    rgid: libc::gid_t,
+
+    euid: Option<libc::uid_t>,
+    egid: Option<libc::gid_t>,
+}
+
+impl EffectiveIdContext {
+    pub fn enter(
+        euid: Option<libc::uid_t>,
+        egid: Option<libc::gid_t>,
+    ) -> Result<EffectiveIdContext> {
+        if let Some(euid) = euid {
+            // Pass the bit pattern of twos-complement `-1` as the real UID to
+            // leave it unchanged.
+            setreuid(-1i32 as libc::uid_t, euid)?;
+        }
+
+        if let Some(egid) = egid {
+            // Pass the bit pattern of twos-complement `-1` as the real GID to
+            // leave it unchanged.
+            setregid(-1i32 as libc::gid_t, egid)?;
+        }
+
+        Ok(EffectiveIdContext { ruid: getuid(), rgid: getgid(), euid, egid })
+    }
+
+    pub fn exit(&self) -> Result<()> {
+        if self.euid.is_some() {
+            // Pass the bit pattern of twos-complement `-1` as the real UID to
+            // leave it unchanged.
+            setreuid(-1i32 as libc::uid_t, self.ruid)?;
+        }
+
+        if self.egid.is_some() {
+            // Pass the bit pattern of twos-complement `-1` as the real GID to
+            // leave it unchanged.
+            setregid(-1i32 as libc::gid_t, self.rgid)?;
+        }
+
+        Ok(())
+    }
+}
+
+impl Drop for EffectiveIdContext {
+    fn drop(&mut self) {
+        self.exit().unwrap()
+    }
+}
+
 /*
  * Libc wrappers
  */
@@ -575,6 +653,46 @@ pub fn fstat(fd: RawFd) -> LibcResult<libc::stat> {
     )
 }
 
+/// A safe wrapper around [`libc::getegid`].
+///
+/// See: `man getegid`
+pub fn getegid() -> libc::gid_t {
+    // SAFETY: The `libc::getegid` function can not fail.
+    unsafe { libc::getegid() }
+}
+
+/// A safe wrapper around [`libc::geteuid`].
+///
+/// See: `man geteuid`
+pub fn geteuid() -> libc::uid_t {
+    // SAFETY: The `libc::geteuid` function can not fail.
+    unsafe { libc::geteuid() }
+}
+
+/// A safe wrapper around [`libc::getpriority`]
+///
+/// See: `man getpriority`
+pub fn getpriority(which: which_t, who: libc::id_t) -> LibcResult<c_int> {
+    errno_clear();
+
+    // SAFETY: `errno` is cleared before calling the function and checked upon
+    //         return.
+    let result: c_int = unsafe { libc::getpriority(which, who) };
+    if errno().code == 0 {
+        Ok(result)
+    } else {
+        Err(errno())
+    }
+}
+
+/// A safe wrapper around [`libc::getgid`].
+///
+/// See `man getgid`
+pub fn getgid() -> libc::gid_t {
+    // SAFETY: The `libc::getgid` function can not fail.
+    unsafe { libc::getgid() }
+}
+
 /// A safe wrapper around [`libc::getpid`].
 ///
 /// See: `man getpid`
@@ -647,7 +765,15 @@ pub fn getsockname(fd: RawFd) -> LibcResult<(libc::sockaddr_un, usize)> {
     Ok((addr, path_len))
 }
 
-/// A safe wrapper round [`libc::listen`].
+/// A safe wrapper around [`libc::getuid`].
+///
+/// See: `man getuid`
+pub fn getuid() -> libc::uid_t {
+    // SAFETY: The `libc::getuid` function can not fail.
+    unsafe { libc::getuid() }
+}
+
+/// A safe wrapper around [`libc::listen`].
 ///
 /// See: `man listen`
 pub fn listen(fd: RawFd, backlog: c_int) -> LibcResult<()> {
@@ -717,6 +843,21 @@ pub fn poll(pollfds: &mut [PollFd], timeout: c_int) -> LibcResult<c_int> {
             timeout,
         )
     })
+}
+
+/// A safe wrapper around the [`libc::prctl`] `PR_SET_NAME` operation.
+///
+/// See: `man PR_SET_NAME`
+pub fn prctl_set_name<S: AsRef<[u8]>>(name: &S) {
+    let mut name_buffer = [0u8; 16];
+    let copy_len = std::cmp::min(name.as_ref().len(), name_buffer.len() - 1);
+    name_buffer[..copy_len].copy_from_slice(&name.as_ref()[..copy_len]);
+
+    // SAFETY: The only error that can be returned by the `libc::prctl`
+    //         `PR_SET_NAME` operation is `EINVAL`.  This error can not occur
+    //         for this operation as the pointer argument refers to a 16-byte
+    //         buffer allocated in this stack frame.
+    unsafe { libc::prctl(libc::PR_SET_NAME, name_buffer.as_ptr() as *const c_void) };
 }
 
 /// A safe wrapper around [`libc::read`].
@@ -825,6 +966,49 @@ pub fn sendmsg(socket_fd: RawFd, buffer: &[u8]) -> LibcResult<isize> {
     //         allocated inside this function.  The return value is checked and
     //         wrapped in a LibcResult.
     libc_result_from_int(unsafe { libc::sendmsg(socket_fd, &msghdr, 0) })
+}
+
+/// A safe wrapper around [`libc::setpgid`].
+///
+/// See: `man setpgid`
+pub fn setpgid(pid: libc::pid_t, pgid: libc::pid_t) -> LibcResult<()> {
+    // SAFETY: The `libc::setpgid` function takes no pointers and the return
+    //         value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setpgid(pid, pgid) })
+}
+
+/// A safe wrapper around [`libc::setpriority`]
+///
+/// See: `man setpriority`
+pub fn setpriority(which: which_t, who: libc::id_t, prio: c_int) -> LibcResult<c_int> {
+    errno_clear();
+
+    // SAFETY: `errno` is cleared before calling the function and checked upon
+    //         return.
+    let result: c_int = unsafe { libc::setpriority(which, who, prio) };
+    if errno().code == 0 {
+        Ok(result)
+    } else {
+        Err(errno())
+    }
+}
+
+/// A safe wrapper around [`libc::setregid`]
+///
+/// See: `man setregid`
+pub fn setregid(rgid: libc::gid_t, egid: libc::gid_t) -> LibcResult<()> {
+    // SAFETY: The `libc::setregid` function takes no pointers and the return
+    //         value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setregid(rgid, egid) })
+}
+
+/// A safe wrapper around [`libc::setreuid`]
+///
+/// See : `man setreuid`
+pub fn setreuid(ruid: libc::uid_t, euid: libc::uid_t) -> LibcResult<()> {
+    // SAFETY: The `libc::setreuid` function takes no pointers and the return
+    //         value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setreuid(ruid, euid) })
 }
 
 /// A safe wrapper around [`libc::sigaddset`]

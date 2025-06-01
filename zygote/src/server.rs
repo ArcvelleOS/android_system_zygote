@@ -18,18 +18,20 @@
 //! This executable can be used to preload and initialize resources before
 //! forking child processes.
 
+use std::ffi::OsStr;
 use std::{os::fd::RawFd, path::Path};
 
 use anyhow::{anyhow, bail, Result};
 use arrayvec::ArrayVec;
 use flatbuffers;
-use log::{error, info};
+use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
+use log::{error, info, warn};
 
 use crate::{
     assert_ok, config, debug_assert_ok,
     file_descriptors::{self, FileDescriptorRegistry},
     introspection::{debug_assert_single_threaded, get_proc_fd_path},
-    messages::{Command, Message},
+    messages::{self, Command, Message, MessageBuffer, MESSAGE_BUFFER_SIZE},
     species::SpeciesRef,
     sys::{self, LoopExit, LoopStatus, PollFd},
 };
@@ -76,10 +78,6 @@ impl<'a> Partition<'a> for PollBuffer {
     }
 }
 
-const MESSAGE_BUFFER_SIZE: usize = 512;
-/// Statically allocated arrays used for receiving messages.
-pub type MessageBuffer = [u8; MESSAGE_BUFFER_SIZE];
-
 #[derive(Debug)]
 enum ServerStatus<T> {
     Continue,
@@ -113,7 +111,11 @@ pub struct Server {
     server_socket: RawFd,
     command_sockets: ArrayVec<RawFd, COMMAND_SOCKET_BUFFER_SIZE>,
 
+    child_priority: Option<i32>,
     server_socket_path: Option<String>,
+
+    preload_uid: Option<libc::uid_t>,
+    preload_gid: Option<libc::gid_t>,
 }
 
 impl Server {
@@ -122,10 +124,6 @@ impl Server {
     ///
     /// Add a destructor to clean up the socket if we create it.
     pub fn new(config: &config::Server) -> Self {
-        // TODO: Only enable for device builds?
-        // NOTE: Operation not permitted on gLinux machines
-        // linux::process::nice(-19).expect("Unable to set Zygote nice level");
-
         let mut registry = FileDescriptorRegistry::new(config.species);
 
         let (server_socket, server_socket_path) = Server::get_server_socket(config).unwrap();
@@ -136,7 +134,7 @@ impl Server {
         let signal_fd = sys::signalfd(-1, &sigset, libc::SFD_NONBLOCK).unwrap();
         registry.register(signal_fd, file_descriptors::Action::Close);
 
-        Self {
+        let server = Self {
             registry,
             species: config.species,
             pid: sys::getpid(),
@@ -145,8 +143,31 @@ impl Server {
             server_socket,
             command_sockets: ArrayVec::new(),
 
+            child_priority: config.child_priority,
             server_socket_path,
+
+            preload_uid: config.preload_uid,
+            preload_gid: config.preload_gid,
+        };
+
+        sys::prctl_set_name(&config.name);
+
+        // Create a new process group for this Zygote server process and its
+        // children.  The following list contains the possible error codes
+        // returned and why they are not applicable to this call site:
+        //  * EACCESS: Not possible; calling on self
+        //  * EINVAL: Both arguments are literals >= 0
+        //  * EPERM: Not applicable; we're creating a new process group, not
+        //           moving between existing ones
+        //  * EPERM: Not applicable; calling on self
+        if let Err(errno) = sys::setpgid(0, 0) {
+            error!("Failed to create process group for Zygote server: {}", errno);
+            std::process::exit(1);
         }
+
+        server.preload(&config.preload_libraries);
+
+        server
     }
 
     fn get_server_socket(config: &config::Server) -> Result<(RawFd, Option<String>)> {
@@ -216,178 +237,192 @@ impl Server {
         partition: &PollPartition<'_>,
     ) -> ServerStatus<impl FnOnce() + use<>> {
         for command_pollfd in partition.command {
-            match command_pollfd.check() {
-                Ok(checked_pollfd) => {
-                    let pollin_result = checked_pollfd.handle_event(libc::POLLIN, &mut |fd| {
-                        sys::call_until_would_block(
-                            || sys::recvmsg::<MESSAGE_BUFFER_SIZE>(fd),
-                            &mut |(readlen, message_buffer): (isize, MessageBuffer)| {
-                                if readlen == 0 {
-                                    return LoopStatus::Break(LoopStatus::Continue);
+            // POLLERR and POLLNVAL should never occur for a command socket.
+            let checked_pollfd = command_pollfd.check().unwrap_or_else(|(fd, error_events)| {
+                panic!("Received polling error for command socket {}: {:?}", fd, error_events)
+            });
+
+            let pollin_result = checked_pollfd.handle_event(libc::POLLIN, &mut |fd| {
+                sys::call_until_would_block(
+                    || sys::recvmsg::<MESSAGE_BUFFER_SIZE>(fd),
+                    &mut |(readlen, message_buffer): (isize, MessageBuffer)| {
+                        if readlen == 0 {
+                            return LoopStatus::Break(LoopStatus::Continue);
+                        }
+
+                        let message = flatbuffers::root::<Message>(&message_buffer).unwrap();
+
+                        match message.command_type() {
+                            Command::Exit => {
+                                self.handle_command_exit(fd);
+
+                                // Break out of the `recvmsg` loop
+                                LoopStatus::Break(
+                                    // Break out of the PollFd loop
+                                    LoopStatus::Break(
+                                        // Exit the server
+                                        ServerStatus::Exit,
+                                    ),
+                                )
+                            }
+                            Command::Stat => {
+                                self.handle_command_stat();
+
+                                // Continue the `recvmsg` loop
+                                LoopStatus::Continue
+                            }
+                            cmd if cmd == self.species.command_type_spawn() => {
+                                if let Some(thunk) = self.handle_command_spawn(message_buffer) {
+                                    // Child process
+
+                                    // Break out of the `recvmsg` loop
+                                    LoopStatus::Break(
+                                        // Break out of the PollFd loop
+                                        LoopStatus::Break(
+                                            // Launch the new application
+                                            ServerStatus::Trampoline(thunk),
+                                        ),
+                                    )
+                                } else {
+                                    // Server process
+
+                                    // Continue the `recvmsg` loop
+                                    LoopStatus::Continue
                                 }
+                            }
+                            cmd @ Command(tag) if tag < Command::ENUM_MAX => {
+                                error!(
+                                    "Command not supported by this species: {}",
+                                    cmd.variant_name().unwrap()
+                                );
 
-                                let message =
-                                    flatbuffers::root::<Message>(&message_buffer).unwrap();
+                                // Continue the `recvmsg` loop
+                                LoopStatus::Continue
+                            }
+                            Command(tag) => {
+                                error!("Invalid command variant encountered: {}", tag);
 
-                                match message.command_type() {
-                                    Command::Spawn => {
-                                        if let Some(thunk) =
-                                            self.handle_command_spawn(message_buffer)
-                                        {
-                                            LoopStatus::Break(LoopStatus::Break(
-                                                ServerStatus::Trampoline(thunk),
-                                            ))
-                                        } else {
-                                            LoopStatus::Continue
-                                        }
-                                    }
-                                    Command::Exit => {
-                                        self.handle_command_exit(fd);
-
-                                        LoopStatus::Break(LoopStatus::Break(ServerStatus::Exit))
-                                    }
-                                    Command::Stat => {
-                                        self.handle_command_stat();
-
-                                        LoopStatus::Continue
-                                    }
-                                    Command(tag) => {
-                                        error!("Invalid command variant encountered: {}", tag);
-
-                                        LoopStatus::Continue
-                                    }
-                                }
-                            },
-                        )
-                        .unwrap()
-                    });
-
-                    match pollin_result {
-                        None => {
-                            // No event was registered for this file descriptor
+                                // Continue the `recvmsg` loop
+                                LoopStatus::Continue
+                            }
                         }
-                        Some(LoopExit::WouldBlock) => {
-                            // All available messages were read from the socket
-                        }
-                        Some(LoopExit::Early(LoopStatus::Continue)) => {
-                            // Zero-length read from socket, continue and wait for SIGHUP
-                        }
-                        Some(LoopExit::Early(LoopStatus::Break(server_status))) => {
-                            // Either messages were read until we received a
-                            // shutdown command or we received a spawn command
-                            // and are in the child process.
-                            return server_status;
-                        }
-                    }
+                    },
+                )
+                .unwrap()
+            });
 
-                    let _ = checked_pollfd.handle_event(libc::POLLHUP, |fd| {
-                        self.registry.remove(fd).unwrap();
-                        self.command_sockets.remove(
-                            self.command_sockets
-                                .iter()
-                                .position(|&search_fd| search_fd == fd)
-                                .unwrap(),
-                        );
-                        sys::close(fd).unwrap();
-                    });
+            match pollin_result {
+                None => {
+                    // No event was registered for this file descriptor
                 }
-                Err((fd, error_events)) => {
-                    // POLLERR and POLLNVAL should never occur for a command socket.
-                    panic!("Received polling error for command socket {}: {:?}", fd, error_events);
+                Some(LoopExit::WouldBlock) => {
+                    // All available messages were read from the socket
+                }
+                Some(LoopExit::Early(LoopStatus::Continue)) => {
+                    // Zero-length read from socket, continue and wait for SIGHUP
+                }
+                Some(LoopExit::Early(LoopStatus::Break(server_status))) => {
+                    // Either messages were read until we received a
+                    // shutdown command or we received a spawn command
+                    // and are in the child process.
+                    return server_status;
                 }
             }
+
+            let _ = checked_pollfd.handle_event(libc::POLLHUP, |fd| {
+                self.registry.remove(fd).unwrap();
+                self.command_sockets.remove(
+                    self.command_sockets.iter().position(|&search_fd| search_fd == fd).unwrap(),
+                );
+                sys::close(fd).unwrap();
+            });
         }
 
+        // Continue the server loop
         ServerStatus::Continue
     }
 
     fn check_server_socket_events(&mut self, partition: &PollPartition<'_>) {
-        match partition.server.check() {
-            Ok(checked_pollfd) => {
-                // No need to check for POLLHUP as it should never occur for a
-                // listen socket.
+        // POLLERR and POLLNVAL should never occur for the server socket.
+        let checked_pollfd = partition.server.check().unwrap_or_else(|(_, error_events)| {
+            panic!("Received polling error for server socket: {:?}", error_events);
+        });
 
-                checked_pollfd.handle_event(libc::POLLIN, &mut |fd| {
-                    sys::call_until_would_block(|| sys::accept(fd), &mut |new_command_fd| {
-                        info!(
-                            "Accepted new command socket connection from PID {}",
-                            sys::get_socket_creds(new_command_fd).unwrap().pid
-                        );
+        checked_pollfd.handle_event(libc::POLLIN, &mut |fd| {
+            sys::call_until_would_block(|| sys::accept(fd), &mut |new_command_fd| {
+                info!(
+                    "Accepted new command socket connection from PID {}",
+                    sys::get_socket_creds(new_command_fd).unwrap().pid
+                );
 
-                        sys::fcntl_setfl(new_command_fd, libc::O_NONBLOCK).unwrap();
+                sys::fcntl_setfl(new_command_fd, libc::O_NONBLOCK).unwrap();
 
-                        self.command_sockets.push(new_command_fd);
-                        self.registry.register(new_command_fd, file_descriptors::Action::Close);
+                self.command_sockets.push(new_command_fd);
+                self.registry.register(new_command_fd, file_descriptors::Action::Close);
 
-                        // Continue reading
-                        LoopStatus::<()>::Continue
-                    })
-                    .unwrap();
-                });
+                // Continue reading
+                LoopStatus::<()>::Continue
+            })
+            .unwrap();
+        });
 
-                // We don't need to check to see if an event was handled as not
-                // receiving any new connections is valid.
-            }
-            Err((_, error_events)) => {
-                // POLLERR and POLLNVAL should never occur for the server socket.
-                panic!("Received polling error for server socket: {:?}", error_events);
-            }
-        }
+        // We don't need to check to see if a POLLIN event was handled as not
+        // receiving any new connections is valid.
+
+        // No need to check for POLLHUP as it should never occur for a
+        // listen socket.
     }
 
     fn check_signalfd_events(&mut self, partition: &PollPartition<'_>) -> ServerStatus<fn()> {
-        match partition.signal.check() {
-            Ok(checked_pollfd) => {
-                checked_pollfd
-                    .handle_event(libc::POLLIN, &mut |fd| {
-                        sys::call_until_would_block(
-                            || sys::read_exact::<libc::signalfd_siginfo>(fd),
-                            &mut |siginfo: libc::signalfd_siginfo| {
-                                match siginfo.ssi_signo as i32 {
-                                    libc::SIGCHLD => {
-                                        info!(
-                                            "Received SIGCHLD from PID {} with status {}",
-                                            siginfo.ssi_pid, siginfo.ssi_status
-                                        );
+        // POLLERR and POLLNVAL should never occur for a signalfd.
+        let checked_pollfd = partition.signal.check().unwrap_or_else(|(_, error_events)| {
+            panic!("Received polling error for signalfd: {:?}", error_events);
+        });
 
-                                        // Continue reading
-                                        LoopStatus::Continue
-                                    }
-                                    libc::SIGINT => {
-                                        info!("Received SIGINT FROM PID {}", siginfo.ssi_pid);
+        checked_pollfd
+            .handle_event(libc::POLLIN, &mut |fd| {
+                sys::call_until_would_block(
+                    || sys::read_exact::<libc::signalfd_siginfo>(fd),
+                    &mut |siginfo: libc::signalfd_siginfo| {
+                        match siginfo.ssi_signo as i32 {
+                            libc::SIGCHLD => {
+                                info!(
+                                    "Received SIGCHLD from PID {} with status {}",
+                                    siginfo.ssi_pid, siginfo.ssi_status
+                                );
 
-                                        // Terminate early
-                                        LoopStatus::Break(libc::SIGINT)
-                                    }
-                                    libc::SIGTERM => {
-                                        info!("Received SIGTERM FROM PID {}", siginfo.ssi_pid);
+                                // Continue reading
+                                LoopStatus::Continue
+                            }
+                            libc::SIGINT => {
+                                info!("Received SIGINT FROM PID {}", siginfo.ssi_pid);
 
-                                        // Terminate early
-                                        LoopStatus::Break(libc::SIGTERM)
-                                    }
-                                    signo => {
-                                        // This should never happen as only SIGCHLD,
-                                        // SIGINT, and SIGTERM are added to the signalfd's
-                                        // mask.
-                                        panic!("Unhandled signal received: {}", signo);
-                                    }
-                                }
-                            },
-                        )
-                        .unwrap()
-                    })
-                    // The server should exit early iff the handler exited
-                    // early due to receiving a SIGINT or SIGTERM.
-                    .map_or(ServerStatus::Continue, |loop_status| match loop_status {
-                        LoopExit::Early(_) => ServerStatus::Exit,
-                        LoopExit::WouldBlock => ServerStatus::Continue,
-                    })
-            }
-            Err((_, error_events)) => {
-                // POLLERR and POLLNVAL should never occur for a signalfd.
-                panic!("Received polling error for signalfd: {:?}", error_events);
-            }
-        }
+                                // Terminate early
+                                LoopStatus::Break(libc::SIGINT)
+                            }
+                            libc::SIGTERM => {
+                                info!("Received SIGTERM FROM PID {}", siginfo.ssi_pid);
+
+                                // Terminate early
+                                LoopStatus::Break(libc::SIGTERM)
+                            }
+                            signo => {
+                                // This should never happen as only SIGCHLD,
+                                // SIGINT, and SIGTERM are added to the signalfd's
+                                // mask.
+                                panic!("Unhandled signal received: {}", signo);
+                            }
+                        }
+                    },
+                )
+                .unwrap()
+            })
+            // The server should exit early iff the handler exited
+            // early due to receiving a SIGINT or SIGTERM.
+            .map_or(ServerStatus::Continue, |loop_status| match loop_status {
+                LoopExit::Early(_) => ServerStatus::Exit,
+                LoopExit::WouldBlock => ServerStatus::Continue,
+            })
     }
 
     fn handle_command_exit(&mut self, fd: RawFd) {
@@ -399,8 +434,7 @@ impl Server {
         message_buffer: MessageBuffer,
     ) -> Option<impl FnOnce() + use<>> {
         let message = flatbuffers::root::<Message>(&message_buffer).unwrap();
-        let spawn_cmd = message.command_as_spawn().unwrap();
-        info!("Received command: (Spawn {})", spawn_cmd.name());
+        info!("Received command: ({:?})", message.command_type());
 
         debug_assert_ok!(self.registry.audit());
 
@@ -422,11 +456,31 @@ impl Server {
         if new_pid == 0 {
             // Child process
 
+            if let Some(priority) = self.child_priority {
+                if sys::setpriority(libc::PRIO_PROCESS, 0, priority).is_err() {
+                    // EINVAL, EPERM, and ESRCH only apply when setting the
+                    // priority of other processes.
+                    warn!("Insufficient permissions to set priority: {}", priority);
+                }
+            }
+
+            // SAFETY: The contents of this message were received from a bound
+            //         UNIX Domain socket.  Processes with permission to read
+            //         and write to this socket are considered authorized to
+            //         spawn processes from this server.
+            //
+            //         The message data will only be read in the child process
+            //         once the server and configuration structs are dropped.
+            //         This ensures that all file descriptor registry actions
+            //         are taken before control is passed to the species code.
+            let spawn_message = unsafe { messages::SpawnMessage::new(message_buffer) };
+
             // Creating this local variable avoids capturing a reference to
             // self.
             let species: SpeciesRef = self.species;
+
             Some(move || {
-                species.gestate(message_buffer);
+                species.gestate(spawn_message);
             })
         } else {
             // Server process
@@ -440,8 +494,49 @@ impl Server {
         info!("Received command: (Stat)");
     }
 
+    fn preload<T: AsRef<OsStr>>(&self, libraries: &Vec<T>) {
+        let _eid_context = sys::EffectiveIdContext::enter(self.preload_uid, self.preload_gid)
+            .unwrap_or_else(|errno| {
+                error!(
+                    "Failed to set effective UID/GID ({:?}/{:?}): {}",
+                    self.preload_uid, self.preload_gid, errno
+                );
+                std::process::exit(1);
+            });
+
+        for library_path in libraries {
+            // SAFETY: The Zygote process-server is designed to load and
+            //         execute code from shared libraries.  If a Zygote process
+            //         is launched with permissions to access these files and
+            //         the user has specified them in the preload set then the
+            //         user acknowledges that the object will be loaded, static
+            //         initializers will be called, and the contained functions
+            //         may be called.
+            let dlopen_result =
+                unsafe { Library::open(Some(library_path), RTLD_GLOBAL | RTLD_NOW) };
+
+            match dlopen_result {
+                Ok(library) => {
+                    info!("Preloaded library SUCCESS: {:?}", library_path.as_ref());
+
+                    // Extract to contained handle to prevent the library from
+                    // being closed as we exit the current scope.
+                    let _ = library.into_raw();
+                }
+                Err(err) => {
+                    error!("Preload library FAILURE: {:?} : {}", library_path.as_ref(), err);
+                }
+            };
+        }
+    }
+
     /// Execute the main server loop until the server receives a SIGTERM or
     /// [`crate::messages::Exit`] message.
+    ///
+    /// The child process thunk is returned to allow the caller to drop the
+    /// server before control flow is transferred to the species-specific
+    /// code.  This allows resources to be cleaned up and possibly sensitive
+    /// data to be deallocated.
     pub fn serve(&mut self) -> Option<impl FnOnce()> {
         loop {
             let mut poll_array = PollBuffer::from(&mut *self);

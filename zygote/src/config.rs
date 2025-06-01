@@ -42,20 +42,55 @@ pub struct Cli {
     pub command_name: String,
 
     /// Additional arguments that might be used by the command
+    #[arg(trailing_var_arg(true))]
     pub command_args: Vec<String>,
+}
+
+/// Configuration values used by the Zygote launch utility.  This API is
+/// temporary as the message types evolve.
+#[derive(Parser)]
+pub struct Launch {
+    /// Controls verbosity of logging; defaults to Warn
+    #[arg(long, alias("verbose"), short_alias('v'), num_args(0..=1), default_value("2"), default_missing_value("4"), value_parser(log_level_parser))]
+    pub log_level: LevelFilter,
+
+    /// Additional arguments that might be used by the command
+    #[arg(trailing_var_arg(true))]
+    pub spawn_args: Vec<String>,
+
+    /// A runtime-defined reference to Species-specific behavior
+    /// implementations.
+    #[arg(long)]
+    pub species: SpeciesRef,
 }
 
 /// Configuration values used to determine the runtime behavior of a Zygote
 /// server.  Parsing implementations are derived using the `clap` crate.
 #[derive(Parser)]
 pub struct Server {
-    /// Process name for the Zygote
-    #[arg(short, long, default_value("zygote"))]
-    pub name: String,
-
     /// Controls verbosity of logging; defaults to Warn
     #[arg(long, alias("verbose"), short_alias('v'), num_args(0..=1), default_value("2"), default_missing_value("4"), value_parser(log_level_parser))]
     pub log_level: LevelFilter,
+
+    /// Process name for the Zygote
+    #[arg(long, short, default_value("zygote"))]
+    pub name: String,
+
+    /// Effective GID to use when preloading shared libraries
+    #[arg(long, value_parser(clap::value_parser!(libc::gid_t).range(0..)))]
+    pub preload_gid: Option<libc::gid_t>,
+
+    /// Libraries to be preloaded by the server
+    #[arg(long("preload-library"), short('l'), action(clap::ArgAction::Append))]
+    pub preload_libraries: Vec<String>,
+
+    /// Effective UID to use when preloading shared libraries
+    #[arg(long, value_parser(clap::value_parser!(libc::uid_t).range(0..)))]
+    pub preload_uid: Option<libc::uid_t>,
+
+    /// Scheduling priority for the Zygote server process
+    #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
+    pub child_priority: Option<i32>,
 
     /// A string representing a valid server socket FD or a location to bind a
     /// new socket
@@ -69,14 +104,14 @@ pub struct Server {
 }
 
 fn log_level_parser(parse_arg: &str) -> Result<LevelFilter> {
-    match parse_arg.parse::<usize>()? {
-        0 => Ok(LevelFilter::Off),
-        1 => Ok(LevelFilter::Error),
-        2 => Ok(LevelFilter::Warn),
-        3 => Ok(LevelFilter::Info),
-        4 => Ok(LevelFilter::Debug),
-        5 => Ok(LevelFilter::Trace),
-        _ => bail!("Invalid log level"),
+    match parse_arg {
+        "0" => Ok(LevelFilter::Off),
+        "1" => Ok(LevelFilter::Error),
+        "2" => Ok(LevelFilter::Warn),
+        "3" => Ok(LevelFilter::Info),
+        "4" => Ok(LevelFilter::Debug),
+        "5" => Ok(LevelFilter::Trace),
+        level => bail!("Invalid log level: {}", level),
     }
 }
 
