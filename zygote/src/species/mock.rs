@@ -19,7 +19,7 @@ use core::ffi::CStr;
 
 use crate::{
     file_descriptors::Action,
-    messages::{self, Message},
+    messages::{self, FromParcel, Message, SpawnPayload},
     species::{file_entry, socket_entry, FileAllowListEntry, SocketAllowListEntry, Species},
 };
 
@@ -52,8 +52,8 @@ impl Species for Turtle {
         ALLOWED_SOCKET_PATHS.iter().any(|entry| entry.data == path)
     }
 
-    fn message_type_spawn(&self) -> Message {
-        Message::SpawnMock
+    fn is_spawn_payload_type(&self, message: &messages::SpawnPayload) -> bool {
+        matches!(message, SpawnPayload::Mock { .. })
     }
 
     fn name(&self) -> &'static str {
@@ -65,10 +65,18 @@ impl Species for Turtle {
     }
 
     fn gestate(&self, spawn_message: messages::SpawnMessage, _priority_final: Option<i32>) -> ! {
-        let parcel = flatbuffers::root::<messages::Parcel>(spawn_message.as_ref()).unwrap();
-        let spawn_cmd = parcel.message_as_spawn_mock().unwrap();
-        println!("Hello from the child process.  My name is {}", spawn_cmd.name());
-        std::process::exit(0)
+        let message = Message::try_from_parcel(spawn_message.as_ref()).unwrap();
+
+        if let Message::Spawn { uid: _, gid: _, payload } = message {
+            if let SpawnPayload::Mock { name } = payload {
+                println!("Hello from the parent process.  My name is {}", name);
+                std::process::exit(0)
+            } else {
+                panic!("Invalid spawn payload for species {}: {:?}", self.name(), payload);
+            }
+        } else {
+            panic!("Invalid message type passed to gestate(): {:?}", message);
+        }
     }
 
     fn get_file_action(&self, _path: &CStr) -> Option<Action> {

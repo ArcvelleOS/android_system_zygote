@@ -23,15 +23,14 @@ use std::{os::fd::RawFd, path::Path};
 
 use anyhow::{anyhow, bail, Result};
 use arrayvec::ArrayVec;
-use flatbuffers::{self};
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_NOW};
 use log::{error, info, warn};
 
 use crate::{
-    assert_ok, config, debug_assert_ok,
+    assert_ok, child_process, config, debug_assert_ok,
     file_descriptors::{self, FileDescriptorRegistry},
     introspection::{debug_assert_single_threaded, get_proc_fd_path},
-    messages::{self, Message, MessageBuffer, Parcel, ToFlatBuffer, MESSAGE_BUFFER_SIZE},
+    messages::{self, FromParcel, Message, MessageBuffer, ToParcel, MESSAGE_BUFFER_SIZE},
     species::SpeciesRef,
     sys::{
         self, LibcResult,
@@ -108,6 +107,7 @@ impl<T> ServerControl<T> {
 enum ClientLoopControl<T> {
     Child(T),
     NextSocket,
+    // TODO: Change the error type to be anyhow::Error
     Error(RawFd, sys::Errno),
     Shutdown,
 }
@@ -276,9 +276,18 @@ impl Server {
                             return Break(ClientLoopControl::NextSocket);
                         }
 
-                        let parcel = flatbuffers::root::<Parcel>(&message_buffer).unwrap();
-
-                        self.dispatch_message_handler(fd, message_buffer, parcel)
+                        match Message::try_from_parcel(&message_buffer) {
+                            Ok(_) => self.dispatch_message_handler(fd, message_buffer),
+                            Err(err) => {
+                                // TODO: Respond with an error
+                                warn!(
+                                    "Invalid message received from client (PID {}): {}",
+                                    sys::get_socket_creds(fd).unwrap().pid,
+                                    err
+                                );
+                                Break(ClientLoopControl::NextSocket)
+                            }
+                        }
                     },
                 )
                 // TODO: Add more extensive error handling.
@@ -417,23 +426,28 @@ impl Server {
         &mut self,
         fd: RawFd,
         message_buffer: MessageBuffer,
-        parcel: Parcel<'_>,
     ) -> LoopControl<ClientLoopControl<impl FnOnce()>> {
-        match parcel.message_type() {
+        match Message::try_from_parcel(&message_buffer).unwrap() {
             Message::Exit => self.handle_message_exit(fd),
             Message::IdentityQuery => self.handle_message_identity_query(fd),
-            msg if msg == self.species.message_type_spawn() => {
-                self.handle_message_spawn(fd, message_buffer)
+            Message::Spawn { payload, .. } => {
+                if self.species.is_spawn_payload_type(&payload) {
+                    self.handle_message_spawn(fd, message_buffer)
+                } else {
+                    // TODO: Respond with an error
+                    error!(
+                        "Incorrect spawn payload for this species {}: {:?}",
+                        self.species.name(),
+                        payload
+                    );
+
+                    // Continue the `recvmsg` loop
+                    Continue
+                }
             }
             Message::Stat => self.handle_message_stat(fd),
-            msg @ Message(tag) if tag < Message::ENUM_MAX => {
-                error!("Message not supported by this species: {}", msg.variant_name().unwrap());
-
-                // Continue the `recvmsg` loop
-                Continue
-            }
-            Message(tag) => {
-                error!("Invalid message variant encountered: {tag}");
+            msg => {
+                warn!("Server received invalid message: {:?}", msg);
 
                 // Continue the `recvmsg` loop
                 Continue
@@ -445,10 +459,11 @@ impl Server {
         &mut self,
         fd: RawFd,
     ) -> LoopControl<ClientLoopControl<Thunk>> {
-        info!("Received client: (Exit {})", sys::get_socket_creds(fd).unwrap().pid);
+        info!("Received message: (Exit {})", sys::get_socket_creds(fd).unwrap().pid);
 
-        let ack_msg = messages::AckBuilder {}.build();
-        if let Err(errno) = Self::send_response(fd, ack_msg.finished_data()) {
+        if let Err(errno) =
+            Self::send_response(fd, Message::AckResponse.to_parcel().finished_data())
+        {
             warn!("Failed to acknowledge Exit message: {errno}")
         }
 
@@ -459,16 +474,15 @@ impl Server {
         &self,
         fd: RawFd,
     ) -> LoopControl<ClientLoopControl<Thunk>> {
-        info!("Received client: (IdentityQuery {})", sys::get_socket_creds(fd).unwrap().pid);
+        info!("Received message: (IdentityQuery {})", sys::get_socket_creds(fd).unwrap().pid);
 
-        let response = messages::IdentityQueryResponseBuilder {
+        let response = Message::IdentityQueryResponse {
             name: &self.name,
             species: self.species.name(),
             arch: std::env::consts::ARCH,
-        }
-        .build();
+        };
 
-        match Self::send_response(fd, response.finished_data()) {
+        match Self::send_response(fd, response.to_parcel().finished_data()) {
             Ok(_) => Continue,
             Err(errno) => {
                 error!("Failed to send IdentityQuery response: {errno}");
@@ -489,8 +503,8 @@ impl Server {
         debug_assert_single_threaded();
         debug_assert_ok!(self.registry.audit());
 
-        let parcel = flatbuffers::root::<Parcel>(&message_buffer).unwrap();
-        info!("Received message: ({:?})", parcel.message_type());
+        let message = Message::try_from_parcel(&message_buffer).unwrap();
+        info!("Received message: ({:?})", message);
 
         #[cfg(target_os = "android")]
         // SAFETY: This is called in a single-threaded context
@@ -540,30 +554,17 @@ impl Server {
                 debug_assert_single_threaded();
 
                 #[cfg(target_os = "android")]
-                {
-                    sys::android::reset_stack_guards();
+                child_process::re_init_android(fds_error_level);
 
-                    // SAFETY: This is called in a single-threaded context
-                    unsafe {
-                        sys::android::fdsan_set_error_level(fds_error_level);
-                    }
-
-                    if sys::android::set_zygote_child().is_err() {
-                        error!("Failed to android_mallopt(M_SET_ZYGOTE_CHILD)");
-                    }
-
-                    if let Err(errno) = sys::mallopt(libc::M_DECAY_TIME, 1) {
-                        error!("Failed to mallopt(M_DECAY_TIME): {}", errno);
-                    }
-                }
+                child_process::re_init_common();
 
                 species.gestate(spawn_message, priority_final)
             }))
         } else {
             // Server process
             info!("Spawned process {}", new_pid);
-            let response = messages::SpawnResponseBuilder { pid: new_pid }.build();
-            match Self::send_response(fd, response.finished_data()) {
+            let response = Message::SpawnResponse { pid: new_pid };
+            match Self::send_response(fd, response.to_parcel().finished_data()) {
                 Ok(_) => Continue,
                 Err(errno) => {
                     error!("Failed to send Spawn response: {}", errno);
@@ -577,10 +578,9 @@ impl Server {
         &mut self,
         fd: RawFd,
     ) -> LoopControl<ClientLoopControl<Thunk>> {
-        info!("Received client: (Stat)");
+        info!("Received message: (Stat)");
 
-        let ack_msg = messages::AckBuilder {}.build();
-        match Self::send_response(fd, ack_msg.finished_data()) {
+        match Self::send_response(fd, Message::AckResponse.to_parcel().finished_data()) {
             Ok(_) => {
                 // Continue the `recvmsg` loop
                 Continue

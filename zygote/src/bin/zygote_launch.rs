@@ -15,12 +15,16 @@
 
 //! Command line utility for launching processes using Zygote species.
 
+use anyhow::Result;
 use clap::Parser;
 
-use zygote::{config, messages};
+use zygote::{
+    config::Launch,
+    messages::{SpawnMessage, TryToParcel, MESSAGE_BUFFER_INIT},
+};
 
-fn main() {
-    let config = config::Launch::parse();
+fn main() -> Result<()> {
+    let config = Launch::parse();
 
     logger::init(
         logger::Config::default()
@@ -28,19 +32,18 @@ fn main() {
             .with_max_level(config.log_level),
     );
 
-    let command_name = config.species.message_type_spawn().variant_name().unwrap().to_string();
-    let spawn_message = messages::build_message(&command_name, &config.spawn_args).unwrap();
+    let builder = config.try_to_parcel()?;
 
-    let mut message_buffer = messages::MESSAGE_BUFFER_INIT;
-    message_buffer.as_mut_slice()[0..spawn_message.finished_data().len()]
-        .copy_from_slice(spawn_message.finished_data());
+    let mut message_buffer = MESSAGE_BUFFER_INIT;
+    message_buffer.as_mut_slice()[0..builder.finished_data().len()]
+        .copy_from_slice(builder.finished_data());
 
     // SAFETY: The contents of this SpawnMessage were parsed from the command
     //         line.  It is assumed that the caller of this program has
     //         permission to take any actions specified by those spawn
     //         arguments.  Any resulting actions will be taken with the
     //         permissions of the current process.
-    let spawn_message = unsafe { messages::SpawnMessage::new(message_buffer) };
+    let spawn_message = unsafe { SpawnMessage::new(message_buffer) };
 
-    config.species.gestate(spawn_message, config.priority_final);
+    config.payload.species().gestate(spawn_message, config.priority_final)
 }

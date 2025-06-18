@@ -15,68 +15,70 @@
 
 //! Command line interface tool for issuing commands to a Zygote
 
-use anyhow::{anyhow, bail, Context};
-use clap::Parser;
+use std::os::fd::RawFd;
 
+use anyhow::{bail, Result};
+use clap::Parser;
+use log::{error, info};
+
+use flatbuffers::FlatBufferBuilder;
 use zygote::{
     config,
-    messages::{self, build_message, Message},
+    messages::{self, FromParcel, Message, TryToParcel},
     sys,
 };
 
-fn main() -> anyhow::Result<()> {
+fn main() -> Result<()> {
     let config = config::Cli::parse();
 
     logger::init(
         logger::Config::default().with_tag_on_device("zygote_cli").with_max_level(config.log_level),
     );
 
-    let finished_builder = build_message(&config.command_name, &config.command_args)
-        .context("Invalid message type or arguments.")?;
+    let builder = config.command.try_to_parcel()?;
 
-    let socket_path = std::path::Path::new(&config.socket);
-    let client_socket = if socket_path.exists() {
+    let client_socket = get_client_socket(&config.socket)?;
+    handle_command_transaction(builder, client_socket)?;
+    sys::close(client_socket)?;
+
+    Ok(())
+}
+
+fn get_client_socket(path_str: &String) -> Result<RawFd> {
+    let socket_path = std::path::Path::new(path_str);
+    if socket_path.exists() {
         let client_socket = sys::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0)?;
-        let socket_addr =
-            sys::bound_socket_address(&config.socket, libc::AF_UNIX as libc::sa_family_t);
+        let socket_addr = sys::bound_socket_address(path_str, libc::AF_UNIX as libc::sa_family_t);
 
         sys::connect(client_socket, &socket_addr)?;
 
-        client_socket
+        Ok(client_socket)
     } else {
-        bail!("Zygote server socket path does not exist");
-    };
+        bail!("Zygote server socket path does not exist")
+    }
+}
 
-    sys::sendmsg(client_socket, finished_builder.finished_data())?;
+fn handle_command_transaction(builder: FlatBufferBuilder, client_socket: RawFd) -> Result<()> {
+    sys::sendmsg(client_socket, builder.finished_data())?;
 
-    let (_, response) = sys::recvmsg::<{ messages::MESSAGE_BUFFER_SIZE }>(client_socket)?;
+    let (_, response_buffer) = sys::recvmsg::<{ messages::MESSAGE_BUFFER_SIZE }>(client_socket)?;
 
-    let parcel = flatbuffers::root::<messages::Parcel>(&response)?;
-    match parcel.message_type() {
-        Message::Ack => {
-            log::info!("Message acknowledged");
+    let response = Message::try_from_parcel(&response_buffer)?;
+    match response {
+        Message::AckResponse => {
+            info!("Message acknowledged");
         }
-        Message::IdentityQueryResponse => {
-            let identity_query_response = parcel
-                .message_as_identity_query_response()
-                .ok_or(anyhow!("Could not unpack IdentityQueryResponse"))?;
-
-            log::info!("Identity query successful: {:?}", identity_query_response);
-            println!("{:?}", identity_query_response);
+        Message::IdentityQueryResponse { .. } => {
+            info!("Identity query successful: {:?}", response);
+            println!("{:?}", response);
         }
-        Message::SpawnResponse => {
-            let spawn_response = parcel
-                .message_as_spawn_response()
-                .ok_or(anyhow!("Could not unpack SpawnResponse"))?;
-
-            log::info!("Spawn successful; New process pid: {}", spawn_response.pid());
+        Message::SpawnResponse { pid } => {
+            info!("Spawn successful; New process pid: {}", pid);
         }
-        Message(tag) => {
-            log::error!("Unexpected response message type: {}", tag);
+        msg => {
+            error!("Unexpected response message: {:?}", msg);
         }
     }
-
-    sys::close(client_socket)?;
 
     Ok(())
 }
