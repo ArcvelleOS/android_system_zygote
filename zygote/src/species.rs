@@ -22,6 +22,7 @@ use std::str::FromStr;
 
 use crate::messages::{SpawnParamsCommon, SpawnPayload};
 
+#[cfg(target_os = "android")]
 pub mod android_native;
 pub mod lib_app;
 #[cfg(any(test, feature = "test"))]
@@ -72,13 +73,38 @@ pub(crate) const fn socket_entry(
 /// A reference type for a statically allocated Species VTable.
 pub type SpeciesRef = &'static (dyn Species + Sync);
 
-/// All production species.
-#[cfg(not(any(test, feature = "test")))]
-const SPECIES_LIST: &[SpeciesRef] = &[&android_native::App, &lib_app::App];
+/// All configured species.
+const SPECIES_LIST: &[SpeciesRef] = &[
+    #[cfg(target_os = "android")]
+    &android_native::App,
+    &lib_app::App,
+    #[cfg(any(test, feature = "test"))]
+    &mock::Turtle,
+];
 
-/// All production and test species.
-#[cfg(any(test, feature = "test"))]
-const SPECIES_LIST: &[SpeciesRef] = &[&android_native::App, &lib_app::App, &mock::Turtle];
+/// Re-initialization data that is gathered and then consumed by species code
+pub enum ReInitWrapper {
+    /// Android specific data
+    #[cfg(target_os = "android")]
+    AndroidNative(android_native::ReInitData),
+    /// LibApp specific data
+    LibApp,
+    /// Mock specific data
+    #[cfg(any(test, feature = "test"))]
+    Mock,
+}
+
+impl ReInitWrapper {
+    /// Retrieve a reference to this enum's [`android_native::ReInitData`]
+    /// struct
+    #[cfg(target_os = "android")]
+    pub fn as_android_native(&self) -> anyhow::Result<&android_native::ReInitData> {
+        match self {
+            ReInitWrapper::AndroidNative(data) => Ok(data),
+            _ => Err(anyhow::anyhow!("Invalid re-initialization data type")),
+        }
+    }
+}
 
 /// A collection of callbacks implemented by Zygote payloads that determine
 /// runtime behaviors such as preloading, process creation, and transfer
@@ -88,6 +114,8 @@ pub trait Species {
     fn abstract_socket_is_allowed(&self, name: &str) -> bool;
     /// Returns true if a bound socket path is allowed to be registered
     fn bound_socket_is_allowed(&self, name: &str) -> bool;
+    /// Gather data that will later be used to re-initialize the child process
+    fn gather_reinitialization_data(&self) -> ReInitWrapper;
     /// Return true if the provided payload is associated with this species
     fn is_spawn_payload_type(&self, message: &SpawnPayload) -> bool;
     /// Returns the name of the species
@@ -98,6 +126,10 @@ pub trait Species {
     fn gestate(&self, spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> !;
     /// Returns the default action for a given file path
     fn get_file_action(&self, path: &CStr) -> Option<crate::file_descriptors::Action>;
+    /// Child-process re-initialization logic that runs before [`child_process::re_initialize`]
+    fn re_initialize_prologue(&self, re_init_data: ReInitWrapper);
+    /// A callback for setting SecComp filters
+    fn set_seccomp_filters(&self, spawn_params: &SpawnParamsCommon);
 
     // Helper functions
 
