@@ -34,12 +34,13 @@ use std::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use arrayvec::{ArrayString, ArrayVec};
+use itertools::{EitherOrBoth, Itertools};
 use zerocopy::IntoBytes;
 
 use zygote_sys::{self as sys, AsCStr, CStringBuffer};
 
 use crate::{
-    introspection::{self, debug_assert_single_threaded, get_proc_fd_link_info},
+    introspection::{debug_assert_single_threaded, get_proc_fd_link_info, ProcFdIterator},
     species::SpeciesRef,
 };
 
@@ -91,8 +92,8 @@ enum FileDescriptorInfo {
 impl fmt::Display for FileDescriptorInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AbstractSocket { name } => write!(f, "Abstract Socket ({})", name),
-            Self::BoundSocket { path } => write!(f, "Bound Socket ({})", path),
+            Self::AbstractSocket { name } => write!(f, "Abstract Socket ({name})"),
+            Self::BoundSocket { path } => write!(f, "Bound Socket ({path})"),
             Self::Fifo => write!(f, "FIFO"),
             Self::File { path, .. } => write!(f, "File ({:?})", path.as_cstr()),
             Self::SignalFd => write!(f, "SignalFD"),
@@ -153,7 +154,7 @@ impl FileDescriptorInfo {
         // using F_SETFD - we're single threaded at this point of execution so
         // there won't be any races.
         let fd_flags = sys::fcntl_getfd(fd)
-            .with_context(|| format!("Unable to call fcntl(F_GETFD) for FD {}", fd))?;
+            .with_context(|| format!("Unable to call fcntl(F_GETFD) for FD {fd}"))?;
 
         // File status flags :
         // - File access mode : (O_RDONLY, O_WRONLY...) we'll pass these through
@@ -168,7 +169,7 @@ impl FileDescriptorInfo {
         //   In particular, it can't set O_SYNC and O_DSYNC. We'll have to test for
         //   their presence and pass them in to open().
         let fs_flags = sys::fcntl_getfl(fd)
-            .with_context(|| format!("Unable to call fcntl(F_GETFL) for FD {}", fd))?;
+            .with_context(|| format!("Unable to call fcntl(F_GETFL) for FD {fd}"))?;
 
         // File offset : Ignore the offset for non seekable files.
         let offset = sys::lseek64(fd, 0, libc::SEEK_CUR).unwrap_or_default();
@@ -394,30 +395,30 @@ impl FileDescriptorRegistry {
     pub fn audit(&self) -> Result<usize> {
         debug_assert_single_threaded();
 
-        let open_fds: Vec<RawFd> = introspection::get_open_file_descriptors().unwrap();
-        for index in 0..std::cmp::max(self.data.len(), open_fds.len()) {
-            if open_fds.len() <= index || self.data[index].fd < open_fds[index] {
-                bail!(
-                    "File descriptor {} ({}) was CLOSED unexpectedly.",
-                    self.data[index].fd,
-                    self.data[index].info
-                );
-            } else if self.data.len() <= index || self.data[index].fd > open_fds[index] {
-                bail!(
-                    "File descriptor {} ({}) was OPENED unexpectedly.",
-                    open_fds[index],
-                    FileDescriptorInfo::try_from(open_fds[index]).unwrap()
-                );
-            } else
-            /* if self.data[index].fd == open_fds[index] */
-            {
-                let current_info = FileDescriptorInfo::try_from(open_fds[index]).unwrap();
-                if self.data[index].info != current_info {
-                    bail!(
-                        "File descriptor {} ({}) has been REOPENED or MODIFIED",
-                        self.data[index].fd,
-                        self.data[index].info
-                    );
+        for item in self.data.iter().zip_longest(ProcFdIterator::new()?) {
+            match item {
+                EitherOrBoth::Both(entry, Ok(open_fd)) => {
+                    if entry.fd != open_fd {
+                        bail!("Registry out of sync: expected {} but found {}", entry.fd, open_fd);
+                    }
+                    let current_info = FileDescriptorInfo::try_from(open_fd)?;
+                    if entry.info != current_info {
+                        bail!(
+                            "File descriptor {} ({}) has been REOPENED or MODIFIED",
+                            entry.fd,
+                            entry.info
+                        );
+                    }
+                }
+                EitherOrBoth::Left(entry) => {
+                    bail!("File descriptor {} ({}) was CLOSED unexpectedly.", entry.fd, entry.info)
+                }
+                EitherOrBoth::Right(Ok(open_fd)) => {
+                    let fd = FileDescriptorInfo::try_from(open_fd)?;
+                    bail!("File descriptor {} ({}) was OPENED unexpectedly.", open_fd, fd)
+                }
+                EitherOrBoth::Both(_, Err(e)) | EitherOrBoth::Right(Err(e)) => {
+                    bail!(e)
                 }
             }
         }
@@ -525,9 +526,8 @@ impl FileDescriptorRegistry {
         let mut registry_index: usize = 0;
         let num_preexisting_entries = self.data.len();
 
-        let open_fds: Vec<RawFd> = introspection::get_open_file_descriptors().unwrap();
-
-        for fd in open_fds {
+        for fd in ProcFdIterator::new().unwrap() {
+            let fd = fd.unwrap();
             if self.is_registered(fd, &mut registry_index, num_preexisting_entries) {
                 continue;
             }
@@ -538,18 +538,18 @@ impl FileDescriptorRegistry {
                     if self.abstract_socket_is_allowed(name) {
                         Action::DupeNull
                     } else {
-                        panic!("Abstract socket name not found in allow list ({}): {}", fd, name);
+                        panic!("Abstract socket name not found in allow list ({fd}): {name}");
                     }
                 }
                 FileDescriptorInfo::BoundSocket { ref path, .. } => {
                     if self.bound_socket_is_allowed(path) {
                         Action::DupeNull
                     } else {
-                        panic!("Bound socket name not found in allow list ({}): {}", fd, path);
+                        panic!("Bound socket name not found in allow list ({fd}): {path}");
                     }
                 }
                 FileDescriptorInfo::Fifo => {
-                    panic!("Unregistered FIFO fd found: {}", fd);
+                    panic!("Unregistered FIFO fd found: {fd}");
                 }
                 FileDescriptorInfo::File { ref path, .. } => {
                     if self.file_is_allowed(path.as_cstr().unwrap()) {
@@ -557,11 +557,11 @@ impl FileDescriptorRegistry {
                             .get_file_action(path.as_cstr().unwrap())
                             .unwrap_or(Action::Reopen)
                     } else {
-                        panic!("File path not found on allow list ({}): {:?}", fd, path);
+                        panic!("File path not found on allow list ({fd}): {path:?}");
                     }
                 }
                 FileDescriptorInfo::SignalFd => {
-                    panic!("Unregistered signal fd found: {}", fd);
+                    panic!("Unregistered signal fd found: {fd}");
                 }
             };
 
@@ -582,7 +582,8 @@ impl FileDescriptorRegistry {
 
         println!("Scanning open file descriptors:");
 
-        for fd in introspection::get_open_file_descriptors().unwrap() {
+        for fd in ProcFdIterator::new().unwrap() {
+            let fd = fd.unwrap();
             println!("\t{} -> {}", fd, FileDescriptorInfo::try_from(fd).unwrap());
         }
     }

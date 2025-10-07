@@ -52,6 +52,10 @@ impl Species for Turtle {
         ALLOWED_SOCKET_PATHS.iter().any(|entry| entry.data == path)
     }
 
+    fn gather_reinitialization_data(&self) -> super::ReInitWrapper {
+        super::ReInitWrapper::Mock
+    }
+
     fn is_spawn_payload_type(&self, message: &messages::SpawnPayload) -> bool {
         matches!(message, SpawnPayload::Mock { .. })
     }
@@ -66,7 +70,7 @@ impl Species for Turtle {
 
     fn gestate(&self, _spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> ! {
         if let SpawnPayload::Mock { name } = spawn_payload {
-            println!("Hello from the child process.  My name is {}", name);
+            println!("Hello from the child process.  My name is {name}");
             std::process::exit(0)
         } else {
             panic!("Invalid spawn payload for species {}: {:?}", self.name(), spawn_payload);
@@ -75,5 +79,13 @@ impl Species for Turtle {
 
     fn get_file_action(&self, _path: &CStr) -> Option<Action> {
         None
+    }
+
+    fn re_initialize_prologue(&self, _re_init_data: super::ReInitWrapper) {
+        // Nothing to do here
+    }
+
+    fn set_seccomp_filters(&self, _spawn_params: &SpawnParamsCommon) {
+        // Nothing to do here
     }
 }

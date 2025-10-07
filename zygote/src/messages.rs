@@ -24,9 +24,16 @@ use anyhow::{bail, Result};
 use arrayvec::ArrayVec;
 use clap::Subcommand;
 use flatbuffers::UnionWIPOffset;
+use itertools::Itertools;
 
 use crate::species::{self, SpeciesRef};
 use capwrap::{CapabilityFlags, RawCap};
+use zygote_sys as sys;
+
+/// Default size for GID vectors
+pub const GID_VECTOR_SIZE: usize = 32;
+/// Default size for rlimit vectors
+pub const RLIMIT_VECTOR_SIZE: usize = 16;
 
 /// Default size for all message parsing and passing.
 pub const MESSAGE_BUFFER_SIZE: usize = 512;
@@ -72,13 +79,26 @@ where
     fn try_from_parcel(buffer: &'a [u8]) -> Result<Self>;
 }
 
+/// Data necessary to call [`zygote_sys::setrlimits`]
+#[derive(Debug, Clone, Copy)]
+pub struct RLimitData {
+    /// Resource ID
+    pub resource: sys::rlimit_resource_t,
+    /// The current resource limit
+    pub soft: libc::rlim_t,
+    /// The maximum resource limit
+    pub hard: libc::rlim_t,
+}
+
 /// Parameters common to all spawn operations
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Clone)]
 pub struct SpawnParamsCommon {
     /// UID for the new process
     pub uid: Option<i32>,
     /// Primary GID for the new process
     pub gid: Option<i32>,
+    /// Name of the new process
+    pub process_name: Option<String>,
     /// Initial scheduling priority for child processes immediately after
     /// forking
     pub priority_initial: Option<i32>,
@@ -93,6 +113,10 @@ pub struct SpawnParamsCommon {
     pub cap_inheritable: Option<CapabilityFlags>,
     /// Bounding capabilities for the child process
     pub cap_bound: Option<CapabilityFlags>,
+    /// Secondary groups for the child process
+    pub secondary_groups: ArrayVec<libc::gid_t, GID_VECTOR_SIZE>,
+    /// Resource limits for the child process
+    pub rlimits: ArrayVec<RLimitData, RLIMIT_VECTOR_SIZE>,
 }
 
 impl SpawnParamsCommon {
@@ -101,12 +125,21 @@ impl SpawnParamsCommon {
         SpawnParamsCommon {
             uid: self.uid.or(other.uid),
             gid: self.gid.or(other.gid),
+            process_name: self.process_name.clone().or(other.process_name.clone()),
             priority_initial: self.priority_initial.or(other.priority_initial),
             priority_final: self.priority_final.or(other.priority_final),
             cap_effective: self.cap_effective.or(other.cap_effective),
             cap_permitted: self.cap_permitted.or(other.cap_permitted),
             cap_inheritable: self.cap_inheritable.or(other.cap_inheritable),
             cap_bound: self.cap_bound.or(other.cap_bound),
+            secondary_groups: self
+                .secondary_groups
+                .iter()
+                .cloned()
+                .chain(other.secondary_groups.iter().cloned())
+                .unique()
+                .collect(),
+            rlimits: self.rlimits.iter().cloned().chain(other.rlimits.iter().cloned()).collect(),
         }
     }
 }
@@ -144,6 +177,31 @@ pub enum Message<'a, 'b> {
     },
     /// Request the server provide runtime statistics
     Stat,
+    /// Response to a [`Message::Stat`]
+    StatResponse {
+        /// Process ID
+        pid: u32,
+        /// Process group ID
+        pgrp: u32,
+        /// Number of minor faults
+        minflt: u64,
+        /// Number of minor faults in waited-for children
+        cminflt: u64,
+        /// Number of major faults
+        majflt: u64,
+        /// Number of major faults in waited-for children
+        cmajflt: u64,
+        /// User time
+        utime: u64,
+        /// System time
+        stime: u64,
+        /// Number of threads in the process
+        num_threads: u64,
+        /// Virtual memory size in bytes
+        vsize: u64,
+        /// Resident set size in number of pages
+        rss: u64,
+    },
 }
 
 impl Message<'_, '_> {
@@ -174,6 +232,7 @@ impl EnumToFlatBufferUnion<inner::Message> for Message<'_, '_> {
             Message::Spawn { .. } => inner::Message::Spawn,
             Message::SpawnResponse { .. } => inner::Message::SpawnResponse,
             Message::Stat => inner::Message::Stat,
+            Message::StatResponse { .. } => inner::Message::StatResponse,
         }
     }
 
@@ -204,12 +263,17 @@ impl EnumToFlatBufferUnion<inner::Message> for Message<'_, '_> {
                 .as_union_value()
             }
             Message::Spawn { params, payload } => {
+                let process_name = params.process_name.clone().unwrap_or("".to_string());
+                let packed_process_name = (&process_name).to_packed(builder);
+                let packed_groups = params.secondary_groups.to_packed(builder);
+                let packed_rlimits = params.rlimits.to_packed(builder);
                 let packed_payload = payload.marshal(builder);
                 inner::Spawn::create(
                     builder,
                     &inner::SpawnArgs {
                         uid: params.uid.unwrap_or(-1),
                         gid: params.gid.unwrap_or(-1),
+                        process_name: Some(packed_process_name),
                         priority_initial: params.priority_initial.unwrap_or(<i32>::MAX),
                         priority_final: params.priority_final.unwrap_or(<i32>::MAX),
                         cap_effective: params
@@ -225,6 +289,8 @@ impl EnumToFlatBufferUnion<inner::Message> for Message<'_, '_> {
                             .map(|cap| cap.bits())
                             .unwrap_or(RawCap::MAX),
                         cap_bound: params.cap_bound.map(|cap| cap.bits()).unwrap_or(RawCap::MAX),
+                        secondary_groups: Some(packed_groups),
+                        rlimits: Some(packed_rlimits),
                         payload_type: payload.inner_type(),
                         payload: Some(packed_payload),
                     },
@@ -236,6 +302,35 @@ impl EnumToFlatBufferUnion<inner::Message> for Message<'_, '_> {
                     .as_union_value()
             }
             Message::Stat => inner::Stat::create(builder, &inner::StatArgs {}).as_union_value(),
+            Message::StatResponse {
+                pid,
+                pgrp,
+                minflt,
+                cminflt,
+                majflt,
+                cmajflt,
+                utime,
+                stime,
+                num_threads,
+                vsize,
+                rss,
+            } => inner::StatResponse::create(
+                builder,
+                &inner::StatResponseArgs {
+                    pid: *pid,
+                    pgrp: *pgrp,
+                    minflt: *minflt,
+                    cminflt: *cminflt,
+                    majflt: *majflt,
+                    cmajflt: *cmajflt,
+                    utime: *utime,
+                    stime: *stime,
+                    num_threads: *num_threads,
+                    vsize: *vsize,
+                    rss: *rss,
+                },
+            )
+            .as_union_value(),
         }
     }
 }
@@ -277,6 +372,8 @@ impl<'a> FromParcel<'a> for Message<'a, 'a> {
                 let uid = if spawn.uid() > 0 { Some(spawn.uid()) } else { None };
                 let gid = if spawn.gid() > 0 { Some(spawn.gid()) } else { None };
 
+                let process_name = spawn.process_name().map(|s| s.to_string());
+
                 let priority_initial = if (-20..20).contains(&spawn.priority_initial()) {
                     Some(spawn.priority_initial())
                 } else {
@@ -297,18 +394,36 @@ impl<'a> FromParcel<'a> for Message<'a, 'a> {
                 let cap_bound = (spawn.cap_bound() != RawCap::MAX)
                     .then(|| CapabilityFlags::from_bits_truncate(spawn.cap_bound()));
 
+                let secondary_groups = spawn
+                    .secondary_groups()
+                    .map(|groups| groups.iter().collect())
+                    .unwrap_or_default();
+
+                let rlimits = spawn
+                    .rlimits()
+                    .iter()
+                    .map(|rlimit| RLimitData {
+                        resource: rlimit.resource() as _,
+                        soft: rlimit.soft() as _,
+                        hard: rlimit.hard() as _,
+                    })
+                    .collect();
+
                 let payload = SpawnPayload::<'a>::from_spawn(&spawn).unwrap();
 
                 Ok(Message::Spawn {
                     params: SpawnParamsCommon {
                         uid,
                         gid,
+                        process_name,
                         priority_initial,
                         priority_final,
                         cap_effective,
                         cap_permitted,
                         cap_inheritable,
                         cap_bound,
+                        secondary_groups,
+                        rlimits,
                     },
                     payload,
                 })
@@ -318,6 +433,22 @@ impl<'a> FromParcel<'a> for Message<'a, 'a> {
                 Ok(Message::SpawnResponse { pid: spawn_response.pid() })
             }
             inner::Message::Stat => Ok(Message::Stat),
+            inner::Message::StatResponse => {
+                let stat = parcel.message_as_stat_response().unwrap();
+                Ok(Message::StatResponse {
+                    pid: stat.pid(),
+                    pgrp: stat.pgrp(),
+                    minflt: stat.minflt(),
+                    cminflt: stat.cminflt(),
+                    majflt: stat.majflt(),
+                    cmajflt: stat.cmajflt(),
+                    utime: stat.utime(),
+                    stime: stat.stime(),
+                    num_threads: stat.num_threads(),
+                    vsize: stat.vsize(),
+                    rss: stat.rss(),
+                })
+            }
             inner::Message(tag) => {
                 bail!("Unknown Message type: {tag}")
             }
@@ -342,6 +473,8 @@ pub enum MessageParser {
         /// Primary GID for the new process
         #[arg(long)]
         gid: Option<i32>,
+        /// Name of the new process
+        process_name: Option<String>,
         /// Initial scheduling priority for child processes immediately after
         /// forking
         #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
@@ -350,6 +483,9 @@ pub enum MessageParser {
         /// entering application code
         #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
         priority_final: Option<i32>,
+        /// Secondary group IDs for the new process
+        #[arg(long)]
+        secondary_groups: Vec<libc::gid_t>,
         /// Species-specific spawn data
         #[command(subcommand)]
         payload: SpawnPayloadParser,
@@ -363,21 +499,30 @@ impl MessageParser {
         match self {
             MessageParser::Exit => Ok(Message::Exit),
             MessageParser::IdentityQuery => Ok(Message::IdentityQuery),
-            MessageParser::Spawn { uid, gid, priority_initial, priority_final, payload } => {
-                Ok(Message::Spawn {
-                    params: SpawnParamsCommon {
-                        uid: *uid,
-                        gid: *gid,
-                        priority_initial: *priority_initial,
-                        priority_final: *priority_final,
-                        cap_effective: None,
-                        cap_permitted: None,
-                        cap_inheritable: None,
-                        cap_bound: None,
-                    },
-                    payload: payload.to_spawn_payload()?,
-                })
-            }
+            MessageParser::Spawn {
+                uid,
+                gid,
+                process_name,
+                priority_initial,
+                priority_final,
+                secondary_groups,
+                payload,
+            } => Ok(Message::Spawn {
+                params: SpawnParamsCommon {
+                    uid: *uid,
+                    gid: *gid,
+                    process_name: process_name.clone(),
+                    priority_initial: *priority_initial,
+                    priority_final: *priority_final,
+                    cap_effective: None,
+                    cap_permitted: None,
+                    cap_inheritable: None,
+                    cap_bound: None,
+                    secondary_groups: secondary_groups.iter().cloned().collect(),
+                    rlimits: ArrayVec::new(),
+                },
+                payload: payload.to_spawn_payload()?,
+            }),
             MessageParser::Stat => Ok(Message::Stat),
         }
     }
@@ -397,6 +542,12 @@ pub enum SpawnPayload<'a> {
     AndroidNative {
         /// Name of the package to start
         package: &'a str,
+        /// Id of the spawn request
+        start_seq: i64,
+        /// The target SDK version for the app.
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        runtime_flags: u32,
     },
     /// Spawn data for [`species::lib_app::App`]
     LibApp {
@@ -418,7 +569,12 @@ impl<'a> SpawnPayload<'a> {
             inner::SpawnPayload::SpawnAndroidNative => {
                 let payload: inner::SpawnAndroidNative<'a> =
                     spawn.payload_as_spawn_android_native().unwrap();
-                Ok(SpawnPayload::AndroidNative { package: payload.package() })
+                Ok(SpawnPayload::AndroidNative {
+                    package: payload.package(),
+                    start_seq: payload.start_seq(),
+                    target_sdk_version: payload.target_sdk_version(),
+                    runtime_flags: payload.runtime_flags(),
+                })
             }
             inner::SpawnPayload::SpawnLibApp => {
                 let payload: inner::SpawnLibApp<'a> = spawn.payload_as_spawn_lib_app().unwrap();
@@ -452,11 +608,21 @@ impl EnumToFlatBufferUnion<inner::SpawnPayload> for SpawnPayload<'_> {
         builder: &mut flatbuffers::FlatBufferBuilder<'_>,
     ) -> flatbuffers::WIPOffset<UnionWIPOffset> {
         match self {
-            SpawnPayload::AndroidNative { package } => {
+            SpawnPayload::AndroidNative {
+                package,
+                start_seq,
+                target_sdk_version,
+                runtime_flags,
+            } => {
                 let packed_package = package.to_packed(builder);
                 inner::SpawnAndroidNative::create(
                     builder,
-                    &inner::SpawnAndroidNativeArgs { package: Some(packed_package) },
+                    &inner::SpawnAndroidNativeArgs {
+                        package: Some(packed_package),
+                        start_seq: *start_seq,
+                        target_sdk_version: *target_sdk_version,
+                        runtime_flags: *runtime_flags,
+                    },
                 )
                 .as_union_value()
             }
@@ -483,10 +649,20 @@ impl EnumToFlatBufferUnion<inner::SpawnPayload> for SpawnPayload<'_> {
 #[command(rename_all = "verbatim")]
 pub enum SpawnPayloadParser {
     /// Request the creation of an AndroidNative process
+    #[cfg(target_os = "android")]
     AndroidNative {
         /// The package to execute
         #[arg(required(true))]
         package: String,
+        /// Id of the spawn request
+        #[arg(required(true))]
+        start_seq: i64,
+        /// The target SDK version for the app.
+        #[arg(required(true))]
+        target_sdk_version: i32,
+        /// Additional flags for the runtime.
+        #[arg(required(true))]
+        runtime_flags: u32,
     },
     /// Request the creation of a LibApp process
     LibApp {
@@ -510,6 +686,7 @@ impl SpawnPayloadParser {
     /// Fetch a reference to the species associated with this payload type
     pub fn species(&self) -> SpeciesRef {
         match self {
+            #[cfg(target_os = "android")]
             SpawnPayloadParser::AndroidNative { .. } => &species::android_native::App,
             SpawnPayloadParser::LibApp { .. } => &species::lib_app::App,
             #[cfg(any(test, feature = "test"))]
@@ -520,9 +697,18 @@ impl SpawnPayloadParser {
     /// Construct a [`SpawnPayload`] from this enum
     pub fn to_spawn_payload(&self) -> Result<SpawnPayload<'_>> {
         match self {
-            SpawnPayloadParser::AndroidNative { package } => {
-                Ok(SpawnPayload::AndroidNative { package: package.as_str() })
-            }
+            #[cfg(target_os = "android")]
+            SpawnPayloadParser::AndroidNative {
+                package,
+                start_seq,
+                target_sdk_version,
+                runtime_flags,
+            } => Ok(SpawnPayload::AndroidNative {
+                package: package.as_str(),
+                start_seq: *start_seq,
+                target_sdk_version: *target_sdk_version,
+                runtime_flags: *runtime_flags,
+            }),
             SpawnPayloadParser::LibApp { path, args } => Ok(SpawnPayload::LibApp {
                 path: path.as_str(),
                 args: args.iter().map(|s| s.as_str()).collect(),
@@ -534,7 +720,7 @@ impl SpawnPayloadParser {
 }
 
 trait ToPacked<'builder> {
-    type PackedType: ?Sized;
+    type PackedType: flatbuffers::Push;
     fn to_packed(&self, builder: &mut flatbuffers::FlatBufferBuilder<'builder>)
         -> Self::PackedType;
 }
@@ -561,7 +747,7 @@ impl<'builder> ToPacked<'builder> for &str {
     }
 }
 
-impl<'builder, const N: usize> ToPacked<'builder> for &ArrayVec<&str, N> {
+impl<'builder, const N: usize> ToPacked<'builder> for ArrayVec<&str, N> {
     type PackedType = flatbuffers::WIPOffset<
         flatbuffers::Vector<'builder, flatbuffers::ForwardsUOffset<&'builder str>>,
     >;
@@ -572,6 +758,38 @@ impl<'builder, const N: usize> ToPacked<'builder> for &ArrayVec<&str, N> {
     ) -> Self::PackedType {
         let packed_strings: Vec<_> = self.iter().map(|s| builder.create_string(s)).collect();
         builder.create_vector(&packed_strings)
+    }
+}
+
+impl<'builder, const N: usize> ToPacked<'builder> for ArrayVec<u32, N> {
+    type PackedType =
+        flatbuffers::WIPOffset<flatbuffers::Vector<'builder, <u32 as flatbuffers::Push>::Output>>;
+
+    fn to_packed(
+        &self,
+        builder: &mut flatbuffers::FlatBufferBuilder<'builder>,
+    ) -> Self::PackedType {
+        builder.create_vector_from_iter(self.iter())
+    }
+}
+
+impl<'builder, const N: usize> ToPacked<'builder> for ArrayVec<RLimitData, N> {
+    type PackedType = flatbuffers::WIPOffset<
+        flatbuffers::Vector<'builder, <inner::RLimitData as flatbuffers::Push>::Output>,
+    >;
+
+    fn to_packed(
+        &self,
+        builder: &mut flatbuffers::FlatBufferBuilder<'builder>,
+    ) -> Self::PackedType {
+        let packed_rlimit_data = self.iter().map(|rlimit_data| {
+            inner::RLimitData::new(
+                rlimit_data.resource as _,
+                rlimit_data.soft as _,
+                rlimit_data.hard as _,
+            )
+        });
+        builder.create_vector_from_iter(packed_rlimit_data)
     }
 }
 

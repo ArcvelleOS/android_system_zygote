@@ -1,3 +1,11 @@
+// Helper types
+
+struct RLimitData {
+    resource: uint32;
+    hard: uint64;
+    soft: uint64;
+}
+
 // Zygote management messages
 
 table Ack {}
@@ -14,6 +22,9 @@ table IdentityQueryResponse {
 
 table SpawnAndroidNative {
     package: string (required);
+    start_seq: int64;
+    target_sdk_version: int32;
+    runtime_flags: uint32;
 }
 
 table SpawnMock {
@@ -35,6 +46,8 @@ table Spawn {
     uid: int32;
     gid: int32;
 
+    process_name: string;
+
     priority_initial: int32;
     priority_final: int32;
 
@@ -42,6 +55,9 @@ table Spawn {
     cap_permitted: uint64;
     cap_inheritable: uint64;
     cap_bound: uint64;
+
+    secondary_groups: [uint32];
+    rlimits: [RLimitData] (required);
 
     payload: SpawnPayload (required);
 }
@@ -52,6 +68,20 @@ table SpawnResponse {
 
 table Stat {}
 
+table StatResponse {
+    pid: uint32;
+    pgrp: uint32;
+    minflt: uint64;
+    cminflt: uint64;
+    majflt: uint64;
+    cmajflt: uint64;
+    utime: uint64;
+    stime: uint64;
+    num_threads: uint64;
+    vsize: uint64;
+    rss: uint64;
+}
+
 union Message {
     Ack,
     Exit,
@@ -60,6 +90,7 @@ union Message {
     Spawn,
     SpawnResponse,
     Stat,
+    StatResponse,
 }
 
 table Parcel {

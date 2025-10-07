@@ -16,7 +16,10 @@
 //! This module provides classes and functions for configuring a Zygote
 //! process.
 
+use std::str::FromStr;
+
 use anyhow::{bail, Result};
+use arrayvec::ArrayVec;
 use clap::Parser;
 use log::LevelFilter;
 
@@ -26,8 +29,6 @@ use crate::{
     },
     species::SpeciesRef,
 };
-
-const ENV_VAR_SOCKET: &str = "ZYGOTE_SOCKET";
 
 /// Configuration values used by the Zygote command line interface.  This API
 /// is temporary as the message types evolve.
@@ -70,6 +71,10 @@ pub struct Launch {
     #[arg(long)]
     pub gid: Option<i32>,
 
+    /// Name of the new process
+    #[arg(long)]
+    pub process_name: Option<String>,
+
     /// Initial scheduling priority for child processes immediately after
     /// forking
     #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
@@ -79,6 +84,10 @@ pub struct Launch {
     /// entering application code
     #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
     pub priority_final: Option<i32>,
+
+    /// Secondary group IDs for the new process
+    #[arg(long)]
+    secondary_groups: Vec<libc::gid_t>,
 }
 
 impl Launch {
@@ -93,12 +102,15 @@ impl Launch {
         SpawnParamsCommon {
             uid: self.uid,
             gid: self.gid,
+            process_name: self.process_name.clone(),
             priority_initial: self.priority_initial,
             priority_final: self.priority_final,
             cap_effective: None,
             cap_permitted: None,
             cap_inheritable: None,
             cap_bound: None,
+            secondary_groups: self.secondary_groups.iter().cloned().collect(),
+            rlimits: ArrayVec::new(),
         }
     }
 }
@@ -134,9 +146,14 @@ pub struct Server {
     pub preload_uid: Option<libc::uid_t>,
 
     /// A string representing a valid server socket FD or a location to bind a
-    /// new socket
-    #[arg(long, default_value = "default", value_parser(socket_arg_parser))]
-    pub socket: String,
+    /// new socket.
+    ///
+    /// When --species=android-native-app is used and this is unspecified, the
+    /// value can be looked up using the following fallback values:
+    /// - environment variable named ANDROID_SOCKET_<name>
+    /// - the path /dev/socket/<name>
+    #[arg(long)]
+    pub socket: Option<String>,
 
     /// A runtime-defined reference to Species-specific behavior
     /// implementations.
@@ -154,6 +171,10 @@ pub struct Server {
     #[arg(long)]
     pub gid: Option<i32>,
 
+    /// Name of the new process
+    #[arg(long)]
+    pub process_name: Option<String>,
+
     /// Initial scheduling priority for child processes immediately after
     /// forking
     #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
@@ -163,6 +184,10 @@ pub struct Server {
     /// entering application code
     #[arg(long, value_parser(clap::value_parser!(i32).range(-20..20)))]
     pub priority_final: Option<i32>,
+
+    /// Secondary group IDs for the new process
+    #[arg(long)]
+    secondary_groups: Vec<libc::gid_t>,
 }
 
 impl Server {
@@ -171,19 +196,22 @@ impl Server {
         SpawnParamsCommon {
             uid: self.uid,
             gid: self.gid,
+            process_name: self.process_name.clone(),
             priority_initial: self.priority_initial,
             priority_final: self.priority_final,
             cap_effective: None,
             cap_permitted: None,
             cap_inheritable: None,
             cap_bound: None,
+            secondary_groups: self.secondary_groups.iter().cloned().collect(),
+            rlimits: ArrayVec::new(),
         }
     }
 }
 
 /// Parse a string into a [`log::LevelFilter`]
 pub fn log_level_parser(parse_arg: &str) -> Result<LevelFilter> {
-    match parse_arg {
+    LevelFilter::from_str(parse_arg).or(match parse_arg {
         "0" => Ok(LevelFilter::Off),
         "1" => Ok(LevelFilter::Error),
         "2" => Ok(LevelFilter::Warn),
@@ -191,17 +219,5 @@ pub fn log_level_parser(parse_arg: &str) -> Result<LevelFilter> {
         "4" => Ok(LevelFilter::Debug),
         "5" => Ok(LevelFilter::Trace),
         level => bail!("Invalid log level: {}", level),
-    }
-}
-
-fn socket_arg_parser(parse_arg: &str) -> Result<String> {
-    if parse_arg == "default" {
-        if let Ok(env_arg) = std::env::var(ENV_VAR_SOCKET) {
-            Ok(env_arg)
-        } else {
-            Ok("".to_owned())
-        }
-    } else {
-        Ok(parse_arg.to_owned())
-    }
+    })
 }

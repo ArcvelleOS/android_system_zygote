@@ -35,7 +35,7 @@ use zygote_sys::{
 use crate::{
     assert_ok, child_process, config, debug_assert_ok,
     file_descriptors::{self, FileDescriptorRegistry},
-    introspection::{debug_assert_single_threaded, get_proc_fd_path},
+    introspection::{debug_assert_single_threaded, get_proc_fd_path, ProcStat},
     messages::{
         self, FromParcel, Message, MessageBuffer, SpawnParamsCommon, ToParcel, MESSAGE_BUFFER_SIZE,
     },
@@ -45,7 +45,6 @@ use crate::{
 const BUFFER_SIZE_CLIENT_SOCKETS: usize = 16;
 const BUFFER_SIZE_POLL: usize = 64;
 const SERVER_SOCKET_BACKLOG: core::ffi::c_int = 10;
-const ZYGOTE_SOCKET_PREFIX: &str = "/dev/socket/";
 
 type PollBuffer = ArrayVec<PollFd, BUFFER_SIZE_POLL>;
 
@@ -110,8 +109,7 @@ impl<T> ServerControl<T> {
 enum ClientLoopControl<T> {
     Child(T),
     NextSocket,
-    // TODO: Change the error type to be anyhow::Error
-    Error(RawFd, sys::Errno),
+    Error(RawFd, anyhow::Error),
     Shutdown,
 }
 
@@ -146,7 +144,8 @@ impl Server {
         let (server_socket, server_socket_path) = Self::get_server_socket(config).unwrap();
         registry.register(server_socket, file_descriptors::Action::Close);
 
-        let sigset = sys::build_sigset(&[libc::SIGCHLD, libc::SIGINT, libc::SIGTERM]).unwrap();
+        let sigset = sys::build_sigset(Self::blocked_signals()).unwrap();
+        // These masks are unblocked in Server::drop.
         sys::sigprocmask(libc::SIG_BLOCK, &sigset).unwrap();
         let signal_fd = sys::signalfd(-1, &sigset, libc::SFD_NONBLOCK).unwrap();
         registry.register(signal_fd, file_descriptors::Action::Close);
@@ -181,7 +180,7 @@ impl Server {
         //           moving between existing ones
         //  * EPERM: Not applicable; calling on self
         if let Err(errno) = sys::setpgid(0, 0) {
-            error!("Failed to create process group for Zygote server: {}", errno);
+            error!("Failed to create process group for Zygote server: {errno}");
             std::process::exit(1);
         }
 
@@ -189,10 +188,14 @@ impl Server {
 
         #[cfg(target_os = "android")]
         if let Err(errno) = sys::mallopt(libc::M_PURGE_ALL, 0) {
-            error!("Failed to mallopt(M_PURGE_ALL): {}", errno);
+            error!("Failed to mallopt(M_PURGE_ALL): {errno}");
         }
 
         server
+    }
+
+    const fn blocked_signals() -> &'static [libc::c_int] {
+        &[libc::SIGCHLD, libc::SIGINT, libc::SIGTERM]
     }
 
     /// Produce a socket file descriptor by one of the following methods:
@@ -200,18 +203,11 @@ impl Server {
     ///   * Opening a new socket and binding it to the provided path
     ///   * Opening a new socket and binding it to a default path
     fn get_server_socket(config: &config::Server) -> Result<(RawFd, Option<String>)> {
-        if config.socket.is_empty() {
-            let mut socket_path = std::path::PathBuf::from(ZYGOTE_SOCKET_PREFIX);
-            socket_path.push(config.name.clone());
-
-            std::fs::create_dir_all(ZYGOTE_SOCKET_PREFIX).unwrap();
-            let socket_fd =
-                sys::create_bound_socket(socket_path.to_str().unwrap(), libc::SOCK_SEQPACKET)?;
-            sys::fcntl_setfl(socket_fd, libc::O_NONBLOCK)?;
-            sys::listen(socket_fd, SERVER_SOCKET_BACKLOG)?;
-
-            Ok((socket_fd, Some(socket_path.to_str().unwrap().to_owned())))
-        } else if let Ok(fd) = config.socket.parse::<RawFd>() {
+        let socket_path_or_fd = config
+            .species
+            .resolve_socket(config)
+            .ok_or_else(|| anyhow!("Could not determine a socket to listen to"))?;
+        if let Ok(fd) = socket_path_or_fd.parse::<RawFd>() {
             if !get_proc_fd_path(fd).exists() {
                 bail!("Provided integer argument does not refer to an open file: {}", fd);
             }
@@ -221,26 +217,30 @@ impl Server {
                 bail!("Provided file descriptor does not refer to a valid socket: {}", fd);
             }
 
+            if sys::get_socket_type(fd)? != libc::SOCK_SEQPACKET {
+                bail!("Provided file descriptor does not refer to a seqpacket socket: {}", fd);
+            }
+
             sys::fcntl_setfl(fd, libc::O_NONBLOCK)?;
             sys::listen(fd, SERVER_SOCKET_BACKLOG)?;
 
             Ok((fd, None))
         } else {
-            let arg_path = Path::new(&config.socket);
+            let arg_path = Path::new(&socket_path_or_fd);
 
             if arg_path.exists() {
-                bail!("Socket argument paths already exists: {}", &config.socket);
+                bail!("Socket argument paths already exists: {}", &socket_path_or_fd);
             }
 
             std::fs::create_dir_all(
                 arg_path.parent().ok_or(anyhow!("Socket path must have a parent directory"))?,
             )?;
 
-            let socket_fd = sys::create_bound_socket(&config.socket, libc::SOCK_SEQPACKET)?;
+            let socket_fd = sys::create_bound_socket(&socket_path_or_fd, libc::SOCK_SEQPACKET)?;
             sys::fcntl_setfl(socket_fd, libc::O_NONBLOCK)?;
             sys::listen(socket_fd, SERVER_SOCKET_BACKLOG)?;
 
-            Ok((socket_fd, Some(config.socket.clone())))
+            Ok((socket_fd, Some(socket_path_or_fd.clone())))
         }
     }
 
@@ -268,7 +268,7 @@ impl Server {
         for client_pollfd in partition.clients {
             // POLLERR and POLLNVAL should never occur for a client socket.
             let checked_pollfd = client_pollfd.check().unwrap_or_else(|(fd, error_events)| {
-                panic!("Received polling error for client socket {}: {:?}", fd, error_events)
+                panic!("Received polling error for client socket {fd}: {error_events:?}")
             });
 
             let pollin_result = checked_pollfd.handle_event(libc::POLLIN, &mut |fd| {
@@ -314,9 +314,9 @@ impl Server {
                         ClientLoopControl::NextSocket => {
                             // Zero-length read from socket, continue and wait for SIGHUP
                         }
-                        ClientLoopControl::Error(fd, errno) => {
+                        ClientLoopControl::Error(fd, err) => {
                             error!(
-                                "Error encountered while responding to client socket {fd}: {errno}"
+                                "Error encountered while responding to client socket {fd}: {err}"
                             );
 
                             self.remove_client_socket(fd);
@@ -450,7 +450,7 @@ impl Server {
             }
             Message::Stat => self.handle_message_stat(fd),
             msg => {
-                warn!("Server received invalid message: {:?}", msg);
+                warn!("Server received invalid message: {msg:?}");
 
                 // Continue the `recvmsg` loop
                 Continue
@@ -489,7 +489,10 @@ impl Server {
             Ok(_) => Continue,
             Err(errno) => {
                 error!("Failed to send IdentityQuery response: {errno}");
-                Break(ClientLoopControl::Error(fd, errno))
+                Break(ClientLoopControl::Error(
+                    fd,
+                    anyhow!("IdentityQuery response failed: {errno}"),
+                ))
             }
         }
     }
@@ -507,76 +510,117 @@ impl Server {
         debug_assert_ok!(self.registry.audit());
 
         let message = Message::try_from_parcel(&message_buffer).unwrap();
-        info!("Received message: ({:?})", message);
+        info!("Received message: ({message:?})");
 
         // TODO: Implement logic to lock some or all of the common spawn
         //       parameters, preventing them from being set by a spawn message.
         let spawn_params = message.get_spawn_params().unwrap().or(&self.spawn_params);
 
-        #[cfg(target_os = "android")]
-        // SAFETY: This is called in a single-threaded context
-        let fds_error_level = unsafe { sys::android::fdsan_get_error_level() };
+        let re_init_data = self.species.gather_reinitialization_data();
+
+        // let clone_args = sys::clone_args::new();
 
         // SAFETY: This is called in a single-threaded context.
         //
-        //         The `fork()` function can produce the following errors:
-        //         EAGAIN, ENOMEM, ENOSYS, ERESTARTNOINTR.
+        //         The `clone3()` function can produce the following errors:
+        //         EACCES, EAGAIN, EBUSY, EEXIST, EINVAL, ENOSPC, ENOMEM,
+        //         EOPNOTSUPP, EPERM, ERESTARTNOINTR, EUSERS.
         //
-        //         The Zygote can not recover from EAGAIN or ENOMEM.  ENOSYS
-        //         will not trigger as the Zygote is designed for systems that
-        //         provide `fork()`.  ERESTARTNOINTR will not trigger during
-        //         normal operations as signals are handled via a signalfd and
-        //         not asynchronous signal handlers.
-        let new_pid = unsafe { sys::fork() }.unwrap();
+        //         The Zygote can not recover from EAGAIN or ENOMEM.
+        //         ERESTARTNOINTR will not trigger during normal operations as
+        //         signals are handled via a signalfd and not asynchronous
+        //         signal handlers.  Errors are logged below.
+        //
+        // TODO: Revert to using `clone3` after b/439747272 is resolved
+        match unsafe { sys::fork() } {
+            Ok(0) => {
+                // Child process
 
-        if new_pid == 0 {
-            // Child process
+                if let Some(priority) = spawn_params.priority_initial {
+                    if sys::setpriority(libc::PRIO_PROCESS, 0, priority).is_err() {
+                        // EINVAL, EPERM, and ESRCH only apply when setting the
+                        // priority of other processes.
+                        warn!("Insufficient permissions to set priority: {priority}");
+                    }
+                }
 
-            if let Some(priority) = spawn_params.priority_initial {
-                if sys::setpriority(libc::PRIO_PROCESS, 0, priority).is_err() {
-                    // EINVAL, EPERM, and ESRCH only apply when setting the
-                    // priority of other processes.
-                    warn!("Insufficient permissions to set priority: {}", priority);
+                // SAFETY: The contents of this message were received from a bound
+                //         UNIX Domain socket.  Processes with permission to read
+                //         and write to this socket are considered authorized to
+                //         spawn processes from this server.
+                //
+                //         The message data will only be read in the child process
+                //         once the server and configuration structs are dropped.
+                //         This ensures that all file descriptor registry actions
+                //         are taken before control is passed to the species code.
+                let spawn_message = unsafe { messages::SpawnMessage::new(message_buffer) };
+
+                // Creating local copies avoids capturing additional references.
+                let species: SpeciesRef = self.species;
+
+                Break(ClientLoopControl::Child(move || {
+                    debug_assert_single_threaded();
+
+                    // This function call must occur here, at the top of the child
+                    // process's stack, to avoid segfaults from changing the stack
+                    // guard in a callee and then segfaulting when return to the
+                    // caller's frame.
+                    #[cfg(target_os = "android")]
+                    sys::android::reset_stack_guards();
+
+                    // Unpack the message in the child process
+                    let message = Message::try_from_parcel(spawn_message.as_ref()).unwrap();
+                    let spawn_payload = message.get_spawn_payload().unwrap();
+
+                    child_process::re_initialize(species, re_init_data, &spawn_params);
+
+                    species.gestate(&spawn_params, spawn_payload);
+                }))
+            }
+            Ok(new_pid) => {
+                // Server process
+                info!("Spawned process {new_pid}");
+                let response = Message::SpawnResponse { pid: new_pid };
+                match Self::send_response(fd, response.to_parcel().finished_data()) {
+                    Ok(_) => Continue,
+                    Err(errno) => {
+                        error!("Failed to send Spawn response: {errno}");
+                        Break(ClientLoopControl::Error(fd, errno.into()))
+                    }
                 }
             }
+            Err(errno) => {
+                // Server process
 
-            // SAFETY: The contents of this message were received from a bound
-            //         UNIX Domain socket.  Processes with permission to read
-            //         and write to this socket are considered authorized to
-            //         spawn processes from this server.
-            //
-            //         The message data will only be read in the child process
-            //         once the server and configuration structs are dropped.
-            //         This ensures that all file descriptor registry actions
-            //         are taken before control is passed to the species code.
-            let spawn_message = unsafe { messages::SpawnMessage::new(message_buffer) };
-
-            // Creating local copies avoids capturing additional references.
-            let species: SpeciesRef = self.species;
-
-            Break(ClientLoopControl::Child(move || {
-                debug_assert_single_threaded();
-
-                #[cfg(target_os = "android")]
-                child_process::re_init_android(fds_error_level);
-
-                child_process::re_init_common(&spawn_params);
-
-                // Unpack the message in the child process
-                let message = Message::try_from_parcel(spawn_message.as_ref()).unwrap();
-
-                species.gestate(&spawn_params, message.get_spawn_payload().unwrap());
-            }))
-        } else {
-            // Server process
-            info!("Spawned process {}", new_pid);
-            let response = Message::SpawnResponse { pid: new_pid };
-            match Self::send_response(fd, response.to_parcel().finished_data()) {
-                Ok(_) => Continue,
-                Err(errno) => {
-                    error!("Failed to send Spawn response: {}", errno);
-                    Break(ClientLoopControl::Error(fd, errno))
+                if errno.is(libc::EACCES) {
+                    // TODO: Print the actual cgroup path once it is present in the spawn params.
+                    error!("Version 2 cgroup membership criteria are not met: <TODO>");
+                } else if errno.is(libc::EAGAIN) {
+                    error!("System has too many running processes");
+                } else if errno.is(libc::EBUSY) {
+                    // TODO: Print the actual cgroup path once it is present in the spawn params.
+                    error!("Version 2 cgroup contains an enabled domain controller: <TODO>");
+                } else if errno.is(libc::EEXIST) {
+                    error!("`set_tid` value already exists in the current namespace");
+                // } else if errno.is(libc::EINVAL) {
+                //     error!(
+                //         "Invalid argument combination to `clone3()` (see man page for details): {clone_args:?}"
+                //     );
+                } else if errno.is(libc::ENOMEM) {
+                    error!("Cannot allocate sufficient memory for a new process");
+                // } else if errno.is(libc::ENOSPC) {
+                //     error!(
+                //         "Either CLONE_NEWPID or CLONE_NEWUSER were specified and the resulting number of nested namespaces would exceed the maximum allowed depth: {clone_args:?}");
+                } else if errno.is(libc::EOPNOTSUPP) {
+                    // TODO: Print the actual cgroup path once it is present in the spawn params.
+                    error!("Destination version 2 cgroup is currently in a domain invalid state: <TODO>");
+                // } else if errno.is(libc::EPERM) {
+                //     error!("Server lacks the correct permissions to clone with the provided arguments: {clone_args:?}");
+                } else {
+                    error!("Unexpected error code returned by call to `clone3()`: {errno}");
                 }
+
+                Break(ClientLoopControl::Error(fd, errno.into()))
             }
         }
     }
@@ -586,15 +630,38 @@ impl Server {
         fd: RawFd,
     ) -> LoopControl<ClientLoopControl<Thunk>> {
         info!("Received message: (Stat)");
+        let proc = match ProcStat::get() {
+            Ok(proc) => proc,
+            Err(err) => {
+                error!("Failed to get ProcStat: {err:?}");
+                return Break(ClientLoopControl::Error(fd, err));
+            }
+        };
+        let response = Message::StatResponse {
+            pid: proc.pid,
+            pgrp: proc.pgrp,
+            minflt: proc.minflt,
+            cminflt: proc.cminflt,
+            majflt: proc.majflt,
+            cmajflt: proc.cmajflt,
+            utime: proc.utime,
+            stime: proc.stime,
+            num_threads: proc.num_threads,
+            vsize: proc.vsize,
+            rss: proc.rss,
+        };
 
-        match Self::send_response(fd, Message::AckResponse.to_parcel().finished_data()) {
+        match Self::send_response(fd, response.to_parcel().finished_data()) {
             Ok(_) => {
                 // Continue the `recvmsg` loop
                 Continue
             }
             Err(errno) => {
-                error!("Failed to send Stat response: {}", errno);
-                Break(ClientLoopControl::Error(fd, errno))
+                error!("Failed to send Stat response: {errno}");
+                Break(ClientLoopControl::Error(
+                    fd,
+                    anyhow!("Failed to send Stat response: {errno}"),
+                ))
             }
         }
     }
@@ -717,6 +784,7 @@ impl Drop for Server {
             self.registry.execute_actions();
         }
 
-        // TODO: Restore signal mask
+        let sigset = sys::build_sigset(Self::blocked_signals()).unwrap();
+        sys::sigprocmask(libc::SIG_UNBLOCK, &sigset).unwrap();
     }
 }

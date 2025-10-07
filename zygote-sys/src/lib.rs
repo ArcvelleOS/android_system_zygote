@@ -27,10 +27,27 @@ use std::{
 };
 
 use anyhow::Result;
+use arrayvec::ArrayVec;
 use static_assertions::const_assert;
 use zerocopy::FromBytes;
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod libc_fill;
+mod process_name;
+
+pub use libc_fill::clone_args;
+pub use process_name::set_new_process_name;
+
+/// A platform-dependent type alias for rlimit resources
+#[allow(non_camel_case_types)]
+#[cfg(all(not(target_os = "android"), target_env = "gnu"))]
+pub type rlimit_resource_t = libc::__rlimit_resource_t;
+
+/// A platform-dependent type alias for rlimit resources
+#[allow(non_camel_case_types)]
+#[cfg(any(target_os = "android", not(target_env = "gnu")))]
+pub type rlimit_resource_t = c_int;
 
 /// Platform-dependent type alias for use with [`libc::getpriority`] and
 /// [`libc::setpriority`].
@@ -91,7 +108,7 @@ impl Errno {
 
     /// Test if the wrapped code matches any of the provided error numbers
     pub fn matches<const N: usize>(&self, query_codes: &[c_int; N]) -> bool {
-        query_codes.iter().any(|&query_code| self.code == query_code)
+        query_codes.contains(&self.code)
     }
 }
 
@@ -214,7 +231,6 @@ impl PollFdChecked<'_> {
     }
 }
 
-// TODO: Consider adding [`closedir`] as a destructor.
 /// Wrapper class for a `libc::DIR` pointer
 pub struct LibcDir {
     inner: NonNull<libc::DIR>,
@@ -225,6 +241,15 @@ impl LibcDir {
     /// Module-private constructor for [`LibcDir`]
     fn from_raw(inner: NonNull<libc::DIR>) -> Self {
         Self { inner }
+    }
+}
+
+impl Drop for LibcDir {
+    fn drop(&mut self) {
+        // SAFETY: The LibcDir argument can only be constructed by the `opendir`
+        //         function which also checks to ensure that the pointer is
+        //         non-null.
+        unsafe { libc::closedir(self.inner.as_ptr()) };
     }
 }
 
@@ -243,7 +268,7 @@ macro_rules! from_bytes_c {
     }
 }
 
-from_bytes_c!(libc::ucred, libc::signalfd_siginfo);
+from_bytes_c!(c_int, libc::ucred, libc::signalfd_siginfo);
 
 // SAFETY: Passing raw byte arrays to `libc` calls is safe.  This leaves the
 //         safety of casting to and from bytes up to the caller.
@@ -450,6 +475,11 @@ pub fn get_file_type(stat: libc::stat) -> libc::mode_t {
     (stat.st_mode as libc::mode_t) & libc::S_IFMT
 }
 
+/// Get the socket type of a UNIX domain socket.
+pub fn get_socket_type(fd: RawFd) -> LibcResult<c_int> {
+    getsockopt(fd, libc::SOL_SOCKET, libc::SO_TYPE)
+}
+
 /// Get the PID, UID, and GID for the remote end of a UNIX domain socket.
 pub fn get_socket_creds(fd: RawFd) -> LibcResult<libc::ucred> {
     getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED)
@@ -553,6 +583,22 @@ pub fn bind<SockAddrType>(fd: RawFd, sockaddr: &SockAddrType) -> LibcResult<()> 
             std::mem::size_of::<SockAddrType>() as libc::socklen_t,
         )
     })
+}
+
+/// An unsafe wrapper around the `clone3` system call
+///
+/// See: `man clone`
+///
+/// # Safety
+/// The safety requirements for `clone3` are complex, with multiple sets of
+/// mutually-incompatible arguments.  The full description of the safety
+/// requirements of this call are listed in the manual pages.  Any non-trivial
+/// invocation of `clone3` will involve lengthy justifications for all
+/// arguments.
+pub unsafe fn clone3(args: &clone_args) -> LibcResult<libc::pid_t> {
+    // SAFETY: The pointer argument is derived from a valid reference and the
+    //         result value is checked and wrapped in a LibcResult.
+    libc_result_from_int(unsafe { libc_fill::clone3(args) as libc::pid_t })
 }
 
 /// A safe wrapper around [`libc::close`].
@@ -766,10 +812,27 @@ pub fn getpriority(which: which_t, who: libc::id_t) -> LibcResult<c_int> {
 
 /// A safe wrapper around [`libc::getgid`].
 ///
-/// See `man getgid`
+/// See: `man getgid`
 pub fn getgid() -> libc::gid_t {
     // SAFETY: The `libc::getgid` function can not fail.
     unsafe { libc::getgid() }
+}
+
+/// A safe wrapper around [`libc::getgroups`]
+///
+/// See: `man getgroups`
+pub fn getgroups<const N: usize>() -> LibcResult<ArrayVec<libc::gid_t, N>> {
+    let mut buffer = [0; N];
+
+    // SAFETY: The pointer argument refers to a stack-allocated buffer
+    //         parameterized by N.  The result value is checked and wrapped in
+    //         LibcResult.
+    let result = unsafe { libc::getgroups(N as c_int, buffer.as_mut_ptr()) };
+
+    match result {
+        -1 => Err(errno()),
+        n => Ok(ArrayVec::from_iter(buffer.into_iter().take(n as usize))),
+    }
 }
 
 /// A safe wrapper around [`libc::getpid`].
@@ -778,6 +841,17 @@ pub fn getgid() -> libc::gid_t {
 pub fn getpid() -> libc::pid_t {
     // SAFETY: The `libc::getpid` function can not fail.
     unsafe { libc::getpid() }
+}
+
+/// A safe wrapper around [`libc::getrlimit`]
+///
+/// See: `man getrlimit`
+pub fn getrlimit(resource: rlimit_resource_t) -> LibcResult<libc::rlimit> {
+    let mut rlimit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+
+    // SAFETY: The pointer argument is derived from a local stack reference and
+    //         the return value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_payload(unsafe { libc::getrlimit(resource, &mut rlimit) }, || rlimit)
 }
 
 /// A safe wrapper around [`libc::getsockopt`].
@@ -944,7 +1018,7 @@ pub fn poll(pollfds: &mut [PollFd], timeout: c_int) -> LibcResult<c_int> {
 /// A safe wrapper around the [`libc::prctl`] `PR_SET_NAME` operation.
 ///
 /// See: `man PR_SET_NAME`
-pub fn prctl_set_name<S: AsRef<[u8]>>(name: &S) {
+pub fn prctl_set_name<S: AsRef<[u8]> + ?Sized>(name: &S) {
     let mut name_buffer = [0u8; 16];
     let copy_len = std::cmp::min(name.as_ref().len(), name_buffer.len() - 1);
     name_buffer[..copy_len].copy_from_slice(&name.as_ref()[..copy_len]);
@@ -1093,6 +1167,16 @@ pub fn sendmsg(socket_fd: RawFd, buffer: &[u8]) -> LibcResult<isize> {
     retry_eintr!(libc_result_from_int(unsafe { libc::sendmsg(socket_fd, &msghdr, 0) }))
 }
 
+/// A safe wrapper around [`libc::setgroups`]
+///
+/// See: `man setgroups`
+pub fn setgroups(groups: &[libc::gid_t]) -> LibcResult<()> {
+    // SAFETY: The length and pointer arguments are derived from a reference
+    //         that outlives the call, and the return value is wrapped in a
+    //         LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setgroups(groups.len(), groups.as_ptr()) })
+}
+
 /// A safe wrapper around [`libc::setpgid`].
 ///
 /// See: `man setpgid`
@@ -1127,6 +1211,15 @@ pub fn setregid(rgid: libc::gid_t, egid: libc::gid_t) -> LibcResult<()> {
     libc_result_from_int_with_void(unsafe { libc::setregid(rgid, egid) })
 }
 
+/// A safe wrapper around [`libc::setresgid`]
+///
+/// See: `man setresgid`
+pub fn setresgid(rgid: libc::gid_t, egid: libc::gid_t, sgid: libc::gid_t) -> LibcResult<()> {
+    // SAFETY: The `libc::setresgid` function takes no pointers and the return
+    //         value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setresgid(rgid, egid, sgid) })
+}
+
 /// A safe wrapper around [`libc::setreuid`]
 ///
 /// See : `man setreuid`
@@ -1134,6 +1227,24 @@ pub fn setreuid(ruid: libc::uid_t, euid: libc::uid_t) -> LibcResult<()> {
     // SAFETY: The `libc::setreuid` function takes no pointers and the return
     //         value is checked and wrapped in a LibcResult.
     libc_result_from_int_with_void(unsafe { libc::setreuid(ruid, euid) })
+}
+
+/// A safe wrapper around [`libc::setresuid`]
+///
+/// See : `man setresuid`
+pub fn setresuid(ruid: libc::uid_t, euid: libc::uid_t, suid: libc::uid_t) -> LibcResult<()> {
+    // SAFETY: The `libc::setresuid` function takes no pointers and the return
+    //         value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setresuid(ruid, euid, suid) })
+}
+
+/// A safe wrapper around [`libc::setrlimit`]
+///
+/// See: `man setrlimit`
+pub fn setrlimit(resource: rlimit_resource_t, rlimit: &libc::rlimit) -> LibcResult<()> {
+    // SAFETY: The pointer argument is derived from a valid reference and the
+    //         return value is checked and wrapped in a LibcResult.
+    libc_result_from_int_with_void(unsafe { libc::setrlimit(resource, rlimit) })
 }
 
 /// A safe wrapper around [`libc::sigaddset`]
@@ -1196,145 +1307,4 @@ pub fn socket(domain: c_int, ty: c_int, protocol: c_int) -> LibcResult<RawFd> {
     //         by `libc::socket`.  The return value is checked and wrapped in
     //         a LibcResult.
     libc_result_from_int(unsafe { libc::socket(domain, ty, protocol) })
-}
-
-/// Android-specific functionality
-#[cfg(target_os = "android")]
-pub mod android {
-    use core::ffi::{c_uint, c_void};
-
-    use anyhow::{anyhow, Result};
-
-    use crate::libc_fill;
-
-    /// Error levels for Android's File Descriptor Sanitizer
-    ///
-    /// See: https://android.googlesource.com/platform/bionic/+/master/docs/fdsan.md
-    #[repr(C)]
-    pub enum FDSanErrorLevel {
-        /// No errors
-        Disabled = 0,
-        /// Warn once(ish) on error, and then downgrade to [`Disabled`]
-        WarnOnce,
-        /// Warn always on error
-        WarnAlways,
-        /// Abort on error
-        Fatal,
-    }
-
-    fn fdsan_error_level(level: c_uint) -> FDSanErrorLevel {
-        match level {
-            0 => FDSanErrorLevel::Disabled,
-            1 => FDSanErrorLevel::WarnOnce,
-            2 => FDSanErrorLevel::WarnAlways,
-            3 => FDSanErrorLevel::Fatal,
-            _ => panic!("Invalid result returned from libc"),
-        }
-    }
-
-    /// Operations supported by [`mallopt`]
-    ///
-    /// See: https://cs.android.com/android/platform/superproject/main/+/main:bionic/libc/platform/bionic/malloc.h;l=54
-    #[derive(Clone, Copy, Debug)]
-    #[repr(C)]
-    pub enum MalloptOpcode {
-        /// Marks the calling process as a profileable zygote child, possibly
-        /// initializing profiling infrastructure.
-        InitZygoteChildProfiling = 1,
-        /// Reset malloc hooks
-        ResetHooks = 2,
-        /// Set an upper bound on the total size in bytes of all allocations
-        /// made using the memory allocation APIs.
-        ///   arg = size_t*
-        ///   arg_size = sizeof(size_t)
-        SetAllocationLimitBytes = 3,
-        /// Called after the zygote forks to indicate this is a child.
-        SetZygoteChild = 4,
-        /// Options to dump backtraces of allocations. These options only
-        /// work when malloc debug has been enabled.
-        ///
-        /// Writes the backtrace information of all current allocations to a file.
-        /// NOTE: arg_size has to be sizeof(FILE*) because FILE is an opaque type.
-        ///   arg = FILE*
-        ///   arg_size = sizeof(FILE*)
-        WriteMallocLeekInfoToFile = 5,
-        /// Get information about the backtraces of all
-        ///   arg = android_mallopt_leak_info_t*
-        ///   arg_size = sizeof(android_mallopt_leak_info_t)
-        GetMallocLeakInfo = 6,
-        /// Free the memory allocated and returned by M_GET_MALLOC_LEAK_INFO.
-        ///   arg = android_mallopt_leak_info_t*
-        ///   arg_size = sizeof(android_mallopt_leak_info_t)
-        FreeMallocLeakInfo = 7,
-        /// Query whether the current process is considered to be profileable by
-        /// the Android platform. Result is assigned to the arg pointer's
-        /// destination.
-        ///   arg = bool*
-        ///   arg_size = sizeof(bool)
-        GetProcessProfileable = 9,
-        /// Maybe enable GWP-ASan. Set *arg to force GWP-ASan to be turned on,
-        /// otherwise this mallopt() will internally decide whether to sample
-        /// the process. The program must be single threaded at the point when
-        /// the android_mallopt function is called.
-        ///   arg = android_mallopt_gwp_asan_options_t*
-        ///   arg_size = sizeof(android_mallopt_gwp_asan_options_t)
-        InitializeGwpAsan = 10,
-        /// Query whether memtag stack is enabled for this process.
-        MemtagStackIsOn = 11,
-        /// Query whether the current process has the decay time enabled so
-        /// that the memory from allocations are not immediately released to the
-        /// OS. Result is assigned to the arg pointer's destination.
-        ///   arg = bool*
-        ///   arg_size = sizeof(bool)
-        GetDecayTimeEnabled = 12,
-    }
-
-    /// A safe wrapper around [`libc_fill::android_fdsan_get_error_level`]
-    ///
-    /// # Safety
-    /// This function is not thread safe.
-    ///
-    /// See: https://android.googlesource.com/platform/bionic/+/master/docs/fdsan.md
-    pub unsafe fn fdsan_get_error_level() -> FDSanErrorLevel {
-        // SAFETY: This function takes not arguments and always succeeds.
-        fdsan_error_level(unsafe { libc_fill::android_fdsan_get_error_level() })
-    }
-
-    /// A safe wrapper around [`libc_fill::android_fdsan_get_error_level`]
-    ///
-    /// # Safety
-    /// This function is not thread safe.
-    ///
-    /// See: https://android.googlesource.com/platform/bionic/+/master/docs/fdsan.md
-    pub unsafe fn fdsan_set_error_level(level: FDSanErrorLevel) -> FDSanErrorLevel {
-        // SAFETY: This function takes an integer argument and always succeeds.
-        fdsan_error_level(unsafe { libc_fill::android_fdsan_set_error_level(level as c_uint) })
-    }
-
-    /// A safe wrapper around [`libc_fill::android_mallopt`] and the
-    /// M_SET_ZYGOTE_CHILD opcode
-    pub fn set_zygote_child() -> Result<()> {
-        // SAFETY: This opcode takes no arguments so a nullptr is passed
-        //         instead.
-        unsafe {
-            libc_fill::android_mallopt(
-                MalloptOpcode::SetZygoteChild as _,
-                std::ptr::null_mut(),
-                std::mem::size_of::<c_void>(),
-            )
-        }
-        .then_some(())
-        .ok_or_else(|| anyhow!("Call to android_mallopt failed: Opcode = M_SET_ZYGOTE_CHILD"))
-    }
-
-    /// Reset the thread local stack protection salt.
-    ///
-    /// The caller should not return after calling this function.  If it does,
-    /// and stack protection is enabled, the program will crash.
-    ///
-    /// TODO: Make this function take a `noreturn` thunk.
-    #[inline(always)]
-    pub fn reset_stack_guards() {
-        libc_fill::android_reset_stack_guards();
-    }
 }
