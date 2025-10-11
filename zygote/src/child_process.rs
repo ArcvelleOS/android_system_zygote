@@ -15,11 +15,14 @@
 
 //! Implementation of behaviors for child processes
 
-use std::ffi::{CStr, CString};
+use std::{
+    convert::Infallible,
+    ffi::{CStr, CString},
+};
 
 use log::warn;
 
-use capwrap::{self, CapabilitiesSet, Capability, CapabilityFlags};
+use cap::{self, CapabilitiesSet, Capability, CapabilityFlags};
 use zygote_sys as sys;
 
 use crate::{
@@ -28,6 +31,14 @@ use crate::{
 };
 
 const ZYGOTE_CHILD_PROCESS_INITIAL_NAME: &CStr = c"zygote-child";
+
+pub(crate) fn maybe_reset_stack_guards(continuation: impl FnOnce() -> Infallible) -> Infallible {
+    #[cfg(target_os = "android")]
+    return rustutils::android::process::reset_stack_guards(continuation);
+
+    #[cfg(not(target_os = "android"))]
+    continuation()
+}
 
 /// Perform child-process initialization tasks that are available on all
 /// supported platforms. All species-specific re-initialization code must
@@ -69,8 +80,8 @@ pub(crate) fn re_initialize(
     if let Some(cap_bound) = spawn_params.cap_bound {
         for flag in cap_bound.complement().iter() {
             let cap = Capability::try_from(flag.bits().trailing_zeros()).unwrap();
-            if capwrap::cap_within_bound(cap) {
-                capwrap::cap_drop_bound(cap).unwrap();
+            if cap::cap_within_bound(cap) {
+                cap::cap_drop_bound(cap).unwrap();
             }
         }
     }
@@ -121,10 +132,10 @@ pub(crate) fn re_initialize(
         .unwrap();
 
     // Set the process name
-    if let Some(name) = &spawn_params.process_name {
-        if let Ok(name_cstr) = CString::new(name.clone()) {
-            sys::set_new_process_name(&name_cstr);
-        }
+    if let Some(name) = &spawn_params.process_name
+        && let Ok(name_cstr) = CString::new(name.clone())
+    {
+        sys::set_new_process_name(&name_cstr);
     }
 
     species.re_initialize_epilogue(spawn_params, spawn_payload, &re_init_data);

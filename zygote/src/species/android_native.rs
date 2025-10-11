@@ -18,6 +18,7 @@
 use bitflags::bitflags;
 use core::ffi::{c_int, CStr};
 use native_activity_thread::run_native_activity_thread;
+use rustutils::android;
 use std::env;
 
 use crate::{
@@ -78,7 +79,7 @@ impl RuntimeFlags {
 
 /// Re-initialization data for AndroidNative applications
 pub struct ReInitData {
-    fds_error_level: sys::android::FDSanErrorLevel,
+    fds_error_level: android::process::FDSanErrorLevel,
 }
 
 /// Behaviors for launching native Android applications.
@@ -111,7 +112,7 @@ impl Species for App {
         // TODO: Add TopApp information
         super::ReInitWrapper::AndroidNative(ReInitData {
             // SAFETY: This is called in a single-threaded context
-            fds_error_level: unsafe { sys::android::fdsan_get_error_level() },
+            fds_error_level: unsafe { android::process::fdsan_get_error_level() },
         })
     }
 
@@ -148,11 +149,10 @@ impl Species for App {
                         log::warn!("Failed to mallopt(M_BIONIC_SET_HEAP_TAGGING_LEVEL): {}", errno);
                     }
 
-                    if !flags.is_native_heap_zero_init_enabled() {
-                        if let Err(errno) = sys::mallopt(libc::M_BIONIC_ZERO_INIT, 0) {
+                    if !flags.is_native_heap_zero_init_enabled()
+                        && let Err(errno) = sys::mallopt(libc::M_BIONIC_ZERO_INIT, 0) {
                             log::warn!("Failed to mallopt(M_BIONIC_ZERO_INIT): {}", errno);
                         }
-                    }
                 }
                 None => {
                     log::warn!(
@@ -217,12 +217,12 @@ impl Species for App {
 
         // SAFETY: This is called in a single-threaded context
         unsafe {
-            sys::android::fdsan_set_error_level(
+            android::process::fdsan_set_error_level(
                 re_init_data.as_android_native().unwrap().fds_error_level,
             );
         }
 
-        if sys::android::set_zygote_child().is_err() {
+        if android::process::set_zygote_child().is_err() {
             log::error!("Failed to android_mallopt(M_SET_ZYGOTE_CHILD)");
         }
 
@@ -231,26 +231,26 @@ impl Species for App {
         }
 
         // Set the cpuset policy and panic on failure
-        if sys::android::cpusets_enabled() {
-            sys::android::set_cpuset_policy(0, sys::android::SchedPolicy::Default).unwrap();
+        if processgroup::cpusets_enabled() {
+            sys::android::set_cpuset_policy(0, processgroup::SchedPolicy::Default).unwrap();
         }
 
         // Set the scheduling policy and panic on failure.  Must be called
         // before losing the permission to set scheduler policy.
-        sys::android::set_sched_policy(0, sys::android::SchedPolicy::Default).unwrap();
+        sys::android::set_sched_policy(0, processgroup::SchedPolicy::Default).unwrap();
 
         // We are going to lose the permission to set scheduler policy during
         // the specialization, so make sure that we don't cache the fd of
         // cgroup path that may cause sepolicy violation by writing value to
         // the cached fd directly when creating new thread.
-        sys::android::drop_task_profiles_resource_caching();
+        processgroup::drop_task_profiles_resource_caching();
     }
 
     fn set_seccomp_filters(&self, spawn_params: &SpawnParamsCommon) {
         if spawn_params.uid.expect("No UID specified") >= AID_APP_START {
-            sys::android::set_app_seccomp_filter();
+            android::process::set_app_seccomp_filter();
         } else {
-            sys::android::set_system_seccomp_filter();
+            android::process::set_system_seccomp_filter();
         }
     }
 }
