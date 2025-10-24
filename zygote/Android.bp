@@ -57,7 +57,7 @@ cc_library_headers {
 rust_defaults {
     name: "libzygote_defaults",
     host_supported: true,
-    edition: "2021",
+    edition: "2024",
     srcs: [
         "src/lib.rs",
         ":libzygote_schemas-rust",
@@ -78,14 +78,16 @@ rust_defaults {
         "libzerocopy",
         "libzygote_sys",
     ],
+    proc_macros: ["libzygote_proc_macros"],
     target: {
         android: {
             shared_libs: [
                 "libseccomp_policy",
+                "libselinux",
             ],
             rustlibs: [
                 "libnative_activity_thread",
-            ]
+            ],
         },
     },
 }
@@ -120,6 +122,7 @@ rust_binary {
         "libzygote",
         "libzygote_sys",
     ],
+    proc_macros: ["libzygote_proc_macros"],
     init_rc: [
         "zygote_next.rc",
     ],

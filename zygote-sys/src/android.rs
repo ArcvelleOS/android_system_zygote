@@ -15,7 +15,7 @@
 
 //! This module provides safe wrappers around Android-specific functionality
 
-use core::ffi::c_uint;
+use core::ffi::{c_uint, CStr};
 
 use anyhow::{anyhow, Result};
 
@@ -136,6 +136,13 @@ pub enum MalloptOpcode {
     GetDecayTimeEnabled = 12,
 }
 
+/// A wrapper around `libprocessgroup`'s `DropTaskProfilesResourceCaching`
+///
+/// See: `system/core/libprocessgroup/include/processgroup/processgroup.h`
+pub fn drop_task_profiles_resource_caching() {
+    inner::DropTaskProfilesResourceCaching();
+}
+
 /// A wrapper around [`inner::android_fdsan_get_error_level`]
 ///
 /// # Safety
@@ -196,8 +203,21 @@ pub fn set_sched_policy(tid: libc::pid_t, policy: SchedPolicy) -> LibcResult<()>
     libc_result_from_int_with_void(inner::set_sched_policy(tid, policy))
 }
 
+/// A wrapper around Android's SELinux context switching mechanism.
+pub fn set_selinux_context(
+    uid: libc::uid_t,
+    is_system_server: bool,
+    se_info: &CStr,
+    name: &CStr,
+) -> LibcResult<()> {
+    // SAFETY: Both `seinfo` and `name` are valid, null-terminated, C-strings
+    libc_result_from_int_with_void(unsafe {
+        inner::selinux_android_setcontext(uid, is_system_server, se_info.as_ptr(), name.as_ptr())
+    })
+}
+
 mod inner {
-    use core::ffi::{c_int, c_uint, c_void};
+    use core::ffi::{c_char, c_int, c_uint, c_void};
 
     use super::SchedPolicy;
 
@@ -235,10 +255,19 @@ mod inner {
         ///
         /// See: https://cs.android.com/android/platform/superproject/main/+/main:bionic/libdl/libdl_android.cpp;l=77
         pub safe fn android_set_application_target_sdk_version(target: c_int);
-    }
 
-    #[allow(dead_code)]
-    unsafe extern "system" {
+        /// Drop the FD cache for the cgroup path.
+        #[link_name = "_Z31DropTaskProfilesResourceCachingv"]
+        pub safe fn DropTaskProfilesResourceCaching();
+
+        /// Set the SELinux context for the current process
+        pub fn selinux_android_setcontext(
+            uid: libc::uid_t,
+            is_system_server: bool,
+            seinfo: *const c_char,
+            name: *const c_char,
+        ) -> c_int;
+
         /// Apply Android's application seccomp filters
         #[link_name = "_Z22set_app_seccomp_filterv"]
         pub safe fn set_app_seccomp_filter();
