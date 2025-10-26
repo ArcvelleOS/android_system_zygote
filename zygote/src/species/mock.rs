@@ -19,9 +19,11 @@ use core::ffi::CStr;
 
 use crate::{
     file_descriptors::Action,
-    messages::{self, SpawnParamsCommon, SpawnPayload},
-    species::{file_entry, socket_entry, FileAllowListEntry, SocketAllowListEntry, Species},
+    species::{
+        file_entry, socket_entry, FileAllowListEntry, SocketAllowListEntry, {Species, SpeciesTag},
+    },
 };
+use zygote_messages::{self as messages, SpawnParamsCommon, SpawnPayload};
 
 #[rustfmt::skip]
 static ALLOWED_FILE_PATHS: [FileAllowListEntry; 1] = [
@@ -58,10 +60,6 @@ impl Species for Turtle {
 
     fn is_spawn_payload_type(&self, message: &messages::SpawnPayload) -> bool {
         matches!(message, SpawnPayload::Mock { .. })
-    }
-
-    fn name(&self) -> &'static str {
-        "mock"
     }
 
     fn file_is_allowed(&self, path_str: &CStr) -> bool {
@@ -101,5 +99,9 @@ impl Species for Turtle {
 
     fn set_seccomp_filters(&self, _spawn_params: &SpawnParamsCommon) {
         // Nothing to do here
+    }
+
+    fn tag(&self) -> SpeciesTag {
+        SpeciesTag::Mock
     }
 }
