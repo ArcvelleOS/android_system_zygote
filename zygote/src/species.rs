@@ -98,7 +98,6 @@ pub trait Species {
     fn re_initialize_epilogue(
         &self,
         spawn_params: &SpawnParamsCommon,
-        spawn_payload: &SpawnPayload,
         re_init_data: &ReInitWrapper,
     );
     /// Child-process re-initialization logic that runs before the rest of the
@@ -106,7 +105,6 @@ pub trait Species {
     fn re_initialize_prologue(
         &self,
         spawn_params: &SpawnParamsCommon,
-        spawn_payload: &SpawnPayload,
         re_init_data: &ReInitWrapper,
     );
     /// A callback for setting SecComp filters
@@ -178,7 +176,8 @@ impl From<&SpawnPayloadParser> for SpeciesRef {
     fn from(value: &SpawnPayloadParser) -> Self {
         match value {
             #[cfg(all(target_os = "android", feature = "android-native"))]
-            SpawnPayloadParser::AndroidNative { .. } => &android_native::App,
+            SpawnPayloadParser::AndroidNative { .. }
+            | SpawnPayloadParser::AndroidNativeSubspecies { .. } => &android_native::App,
             #[cfg(feature = "libapp")]
             SpawnPayloadParser::LibApp { .. } => &lib_app::App,
             #[cfg(any(test, feature = "mock"))]
