@@ -25,8 +25,7 @@ use arrayvec::ArrayVec;
 use clap::Subcommand;
 use itertools::Itertools;
 
-use crate::species::{self, SpeciesRef};
-use capwrap::{CapabilityFlags, RawCap};
+use cap::{CapabilityFlags, RawCap};
 use zygote_proc_macros::{FlattenParcel, MarshalParcel, UnmarshalParcel};
 use zygote_sys as sys;
 
@@ -41,6 +40,10 @@ pub const MESSAGE_BUFFER_SIZE: usize = 512;
 pub const MESSAGE_BUFFER_INIT: [u8; MESSAGE_BUFFER_SIZE] = [0; MESSAGE_BUFFER_SIZE];
 /// Statically allocated arrays used for receiving messages.
 pub type MessageBuffer = [u8; MESSAGE_BUFFER_SIZE];
+
+/// The maximum size for buffers holding message arguments.
+#[allow(dead_code)]
+const MESSAGE_ARG_BUFFER_MAX: usize = 32;
 
 /// A trait for helper structs that can be marshaled into a FlatBuffer
 trait MarshalParcel<InnerType> {
@@ -115,9 +118,10 @@ fn unmarshal_capability_flags(cap: &RawCap) -> Option<CapabilityFlags> {
     }
 }
 
+#[cfg(feature = "libapp")]
 fn unmarshal_libapp_args<'a>(
     args: &flatbuffers::Vector<'a, flatbuffers::ForwardsUOffset<&'a str>>,
-) -> ArrayVec<&'a str, { crate::species::lib_app::MAX_ARGS }> {
+) -> ArrayVec<&'a str, { MESSAGE_ARG_BUFFER_MAX }> {
     args.iter().collect()
 }
 
@@ -420,6 +424,7 @@ pub enum SpawnPayload<'a> {
         runtime_flags: u32,
     },
     /// Spawn data for [`species::lib_app::App`]
+    #[cfg(feature = "libapp")]
     #[inner_type_name = "SpawnLibApp"]
     LibApp {
         /// Path to the shared library to load
@@ -428,7 +433,7 @@ pub enum SpawnPayload<'a> {
         /// Arguments to pass to the entry function
         #[marshal(packed)]
         #[unmarshal(map = unmarshal_libapp_args)]
-        args: ArrayVec<&'a str, { crate::species::lib_app::MAX_ARGS }>,
+        args: ArrayVec<&'a str, { MESSAGE_ARG_BUFFER_MAX }>,
     },
     /// Spawn data for [`species::mock::Turtle`]
     #[inner_type_name = "SpawnMock"]
@@ -444,7 +449,7 @@ pub enum SpawnPayload<'a> {
 #[command(rename_all = "verbatim")]
 pub enum SpawnPayloadParser {
     /// Request the creation of an AndroidNative process
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", feature = "android-native"))]
     AndroidNative {
         /// The package to execute
         #[arg(required(true))]
@@ -463,6 +468,7 @@ pub enum SpawnPayloadParser {
         runtime_flags: u32,
     },
     /// Request the creation of a LibApp process
+    #[cfg(feature = "libapp")]
     LibApp {
         /// Path to the library to load
         #[arg(required(true))]
@@ -472,7 +478,7 @@ pub enum SpawnPayloadParser {
         args: Vec<String>,
     },
     /// Request the creation of a Mock process
-    #[cfg(any(test, feature = "test"))]
+    #[cfg(any(test, feature = "mock"))]
     Mock {
         /// The name to print in the new process
         #[arg(required(true))]
@@ -481,21 +487,10 @@ pub enum SpawnPayloadParser {
 }
 
 impl SpawnPayloadParser {
-    /// Fetch a reference to the species associated with this payload type
-    pub fn species(&self) -> SpeciesRef {
-        match self {
-            #[cfg(target_os = "android")]
-            SpawnPayloadParser::AndroidNative { .. } => &species::android_native::App,
-            SpawnPayloadParser::LibApp { .. } => &species::lib_app::App,
-            #[cfg(any(test, feature = "test"))]
-            SpawnPayloadParser::Mock { .. } => &species::mock::Turtle,
-        }
-    }
-
     /// Construct a [`SpawnPayload`] from this enum
     pub fn to_spawn_payload(&self) -> Result<SpawnPayload<'_>> {
         match self {
-            #[cfg(target_os = "android")]
+            #[cfg(all(target_os = "android", feature = "android-native"))]
             SpawnPayloadParser::AndroidNative {
                 package,
                 se_info,
@@ -509,6 +504,7 @@ impl SpawnPayloadParser {
                 target_sdk_version: *target_sdk_version,
                 runtime_flags: *runtime_flags,
             }),
+            #[cfg(feature = "libapp")]
             SpawnPayloadParser::LibApp { path, args } => Ok(SpawnPayload::LibApp {
                 path: path.as_str(),
                 args: args.iter().map(|s| s.as_str()).collect(),
