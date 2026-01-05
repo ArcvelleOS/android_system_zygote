@@ -16,11 +16,12 @@
 //! Implementation of the Species trait for Android Native Applications.
 
 use core::ffi::CStr;
-use native_activity_thread::{app_process_init, preload_lib, run_native_activity_thread};
+
 use rustutils::android;
 
+use native_activity_thread::{app_process_init, preload_lib, run_native_activity_thread};
 use processgroup::{
-    processgroup::drop_task_profiles_resource_caching,
+    processgroup::{cgroup, drop_task_profiles_resource_caching},
     sched::{cpusets_enabled, SchedPolicy},
 };
 
@@ -34,6 +35,12 @@ use zygote_sys::{self as sys, AsCStr};
 
 const AID_APP_START: i32 = 10000;
 
+const LOGD_SOCKET_PATH: &str = "/dev/socket/logdw";
+const PMSG_FILE_PATH: &str = "/dev/pmsg0";
+
+static ALLOWED_PEER_SOCKET_PATHS: &[&str] = &[LOGD_SOCKET_PATH];
+static ALLOWED_FILE_PATHS: &[&str] = &[PMSG_FILE_PATH];
+
 /// Re-initialization data for AndroidNative applications
 pub struct ReInitData {
     fds_error_level: android::process::FDSanErrorLevel,
@@ -43,12 +50,16 @@ pub struct ReInitData {
 pub struct App;
 
 impl Species for App {
-    fn abstract_socket_is_allowed(&self, _name: &str) -> bool {
+    fn bound_abstract_socket_is_allowed(&self, _name: &str) -> bool {
         false
     }
 
-    fn bound_socket_is_allowed(&self, _path: &str) -> bool {
+    fn bound_socket_path_is_allowed(&self, _path: &str) -> bool {
         false
+    }
+
+    fn peer_socket_path_is_allowed(&self, path: &str) -> bool {
+        ALLOWED_PEER_SOCKET_PATHS.contains(&path)
     }
 
     fn gather_reinitialization_data(&self) -> super::ReInitWrapper {
@@ -61,6 +72,10 @@ impl Species for App {
         })
     }
 
+    fn get_socket_env_var_prefix(&self) -> &'static str {
+        "ANDROID_SOCKET_"
+    }
+
     fn is_spawn_payload_type(&self, message: &messages::SpawnPayload) -> bool {
         matches!(
             message,
@@ -68,8 +83,16 @@ impl Species for App {
         )
     }
 
-    fn file_is_allowed(&self, _path: &CStr) -> bool {
-        false
+    fn file_is_allowed(&self, path: &CStr) -> bool {
+        ALLOWED_FILE_PATHS.contains(&path.to_str().unwrap())
+    }
+
+    fn sync_fd_state(&self) {
+        // We need to call `__android_log_close` to close the logger FDs to sync the internal state
+        // of LogdSocket.
+        // c.f. https://cs.android.com/android/platform/superproject/main/+/main:system/logging/liblog/logd_writer.cpp;l=57
+        #[cfg(target_os = "android")]
+        sys::android::log_close();
     }
 
     fn gestate(&self, _spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> ! {
@@ -95,6 +118,9 @@ impl Species for App {
             library_path,
             library_dirs,
             permitted_library_paths,
+            shared,
+            zip_path,
+            native_shared_lib_path,
             preload_func,
             uid_gid_min,
             uid_gid_max,
@@ -111,12 +137,33 @@ impl Species for App {
         //         the `preload_func` has the correct signature (takes no arguments, returns
         //         nothing).
         unsafe {
-            preload_lib(library_path, library_dirs, permitted_library_paths, *preload_func);
+            preload_lib(
+                library_path,
+                library_dirs,
+                permitted_library_paths,
+                *target_sdk_version,
+                *shared,
+                zip_path,
+                native_shared_lib_path,
+                *preload_func,
+            );
         };
     }
 
-    fn get_file_action(&self, _path: &CStr) -> Option<Action> {
-        None
+    fn get_peer_socket_action(&self, path: &str) -> Option<Action> {
+        match path {
+            // logger FDs will be closed in `sync_fd_state`
+            LOGD_SOCKET_PATH => Some(Action::Ignore),
+            _ => None,
+        }
+    }
+
+    fn get_file_action(&self, path: &CStr) -> Option<Action> {
+        match path.to_str().unwrap() {
+            // logger FDs will be closed in `sync_fd_state`
+            PMSG_FILE_PATH => Some(Action::Ignore),
+            _ => None,
+        }
     }
 
     fn re_initialize_epilogue(
@@ -145,7 +192,7 @@ impl Species for App {
 
     fn re_initialize_prologue(
         &self,
-        _spawn_params: &SpawnParamsCommon,
+        spawn_params: &SpawnParamsCommon,
         re_init_data: &super::ReInitWrapper,
     ) {
         debug_assert_single_threaded();
@@ -163,6 +210,15 @@ impl Species for App {
 
         if let Err(errno) = sys::mallopt(libc::M_DECAY_TIME, 1) {
             log::error!("Failed to mallopt(M_DECAY_TIME): {errno}");
+        }
+
+        // Create a cgroup for the process
+        if sys::getuid() == 0 {
+            cgroup::create(
+                spawn_params.uid.expect("No UID specified").try_into().unwrap(),
+                sys::getpid(),
+            )
+            .expect("Unable to create cgroup for process");
         }
 
         // Set the cpuset policy and panic on failure
@@ -194,5 +250,20 @@ impl Species for App {
 
     fn tag(&self) -> SpeciesTag {
         SpeciesTag::AndroidNative
+    }
+
+    fn on_server_ready(&self) {
+        if let Err(e) = android::system_properties::write("zygote.zygote_next.server_ready", "true")
+        {
+            log::error!("Failed to set zygote.zygote_next.server_ready: {e}");
+        }
+    }
+
+    fn on_server_destroy(&self) {
+        if let Err(e) =
+            android::system_properties::write("zygote.zygote_next.server_ready", "false")
+        {
+            log::error!("Failed to set zygote.zygote_next.server_ready: {e}");
+        }
     }
 }

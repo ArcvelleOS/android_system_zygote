@@ -35,6 +35,7 @@ use std::{
 use anyhow::{anyhow, bail, Context, Result};
 use arrayvec::{ArrayString, ArrayVec};
 use itertools::{EitherOrBoth, Itertools};
+use log::info;
 use zerocopy::IntoBytes;
 
 use crate::{
@@ -62,17 +63,39 @@ static ALLOWED_FILE_PATHS: &[&str] = &[DEV_NULL_PATH, DEV_URANDOM_PATH];
 
 /// Socket paths used by the Zygote that are allowed to be registered
 static ALLOWED_SOCKET_PATHS: &[&str] = &[];
+/// Peer socket paths that the Zygote is allowed to connect to
+static ALLOWED_PEER_SOCKET_PATHS: &[&str] = &[];
+
+#[derive(Eq, PartialEq)]
+enum SocketAddress {
+    Path(ArrayString<{ sys::BUFFER_SIZE_STRINGS }>),
+    Abstract(ArrayString<{ sys::BUFFER_SIZE_STRINGS }>),
+}
+
+impl fmt::Display for SocketAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Path(path) => write!(f, "{path}"),
+            Self::Abstract(path) => write!(f, "@{path}"),
+        }
+    }
+}
+
+impl AsRef<str> for SocketAddress {
+    fn as_ref(&self) -> &str {
+        match self {
+            Self::Path(path) => path,
+            Self::Abstract(name) => name,
+        }
+    }
+}
 
 /// Information necessary to identify and perform actions for supported file
 /// types.
 #[derive(Eq, PartialEq)]
 enum FileDescriptorInfo {
-    AbstractSocket {
-        name: ArrayString<{ sys::BUFFER_SIZE_STRINGS }>,
-    },
-    BoundSocket {
-        path: ArrayString<{ sys::BUFFER_SIZE_STRINGS }>,
-    },
+    BoundSocket(SocketAddress),
+    ConnectedSocket(SocketAddress),
     Fifo,
     File {
         dev: u64,
@@ -91,8 +114,8 @@ enum FileDescriptorInfo {
 impl fmt::Display for FileDescriptorInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::AbstractSocket { name } => write!(f, "Abstract Socket ({name})"),
-            Self::BoundSocket { path } => write!(f, "Bound Socket ({path})"),
+            Self::BoundSocket(address) => write!(f, "Bound Socket ({address})"),
+            Self::ConnectedSocket(address) => write!(f, "Connected Socket ({address})"),
             Self::Fifo => write!(f, "FIFO"),
             Self::File { path, .. } => write!(f, "File ({:?})", path.as_cstr()),
             Self::SignalFd => write!(f, "SignalFD"),
@@ -192,21 +215,34 @@ impl FileDescriptorInfo {
     /// Get the socket name and parse it into either a Abstract or Bound
     /// SocketInfo struct.
     fn get_socket_info(fd: RawFd) -> Result<FileDescriptorInfo> {
-        let (addr, path_len) = sys::getsockname(fd)?;
-        let sun_bytes: &[u8] = &addr.sun_path.as_bytes()[..path_len];
+        match sys::getsockname(fd)? {
+            Some((addr, path_len)) => {
+                let sun_bytes = &addr.sun_path.as_bytes()[..path_len];
+                let socket_address = Self::get_socket_address(sun_bytes)?;
+                Ok(FileDescriptorInfo::BoundSocket(socket_address))
+            }
+            None => {
+                let (addr, path_len) = sys::getpeername(fd)?.unwrap();
+                let sun_bytes = &addr.sun_path.as_bytes()[..path_len];
+                let socket_address = Self::get_socket_address(sun_bytes)?;
+                Ok(FileDescriptorInfo::ConnectedSocket(socket_address))
+            }
+        }
+    }
 
+    fn get_socket_address(sun_bytes: &[u8]) -> Result<SocketAddress> {
         match sun_bytes {
-            [0, text @ ..] => Ok(FileDescriptorInfo::AbstractSocket {
+            [0, text @ ..] => Ok(SocketAddress::Abstract(
                 // Retain any NUL bytes in abstract socket. These are *not* truncated when looking
                 // up abstract sockets, unlike bound sockets which uses NUL-terminated filesystem
                 // paths.
-                name: ArrayString::from(std::str::from_utf8(text)?).unwrap(),
-            }),
-            text => Ok(FileDescriptorInfo::BoundSocket {
+                ArrayString::from(std::str::from_utf8(text)?).unwrap(),
+            )),
+            text => Ok(SocketAddress::Path(
                 // getsockname() on bound sockets always return NUL-terminated names, so use
                 // from_bytes_with_nul() to truncated that here.
-                path: ArrayString::from(CStr::from_bytes_with_nul(text)?.to_str()?).unwrap(),
-            }),
+                ArrayString::from(CStr::from_bytes_with_nul(text)?.to_str()?).unwrap(),
+            )),
         }
     }
 }
@@ -220,9 +256,11 @@ pub fn assert_fd_open_to(fd: RawFd, target: &str) {
     assert!(crate::introspection::get_proc_fd_path(fd).exists());
 
     match FileDescriptorInfo::try_from(fd).unwrap() {
-        FileDescriptorInfo::AbstractSocket { name } => assert_eq!(name.as_str(), target),
-        FileDescriptorInfo::BoundSocket { path, .. } => {
-            assert_eq!(path.as_str(), target)
+        FileDescriptorInfo::BoundSocket(address) => {
+            assert_eq!(address.as_ref(), target)
+        }
+        FileDescriptorInfo::ConnectedSocket(address) => {
+            assert_eq!(address.as_ref(), target)
         }
         FileDescriptorInfo::File { path, .. } => {
             assert_eq!(path.as_cstr().unwrap().to_str().unwrap(), target)
@@ -303,8 +341,8 @@ impl FileDescriptorEntry {
                     offset,
                     ..
                 } => {
-                    let new_fd =
-                        sys::open(path.as_cstr().unwrap(), *fs_flags_open).unwrap_or_else(|_| {
+                    let new_fd = sys::open(path.as_cstr().unwrap(), *fs_flags_open, None)
+                        .unwrap_or_else(|_| {
                             panic!(
                                 "Failed to open new file descriptor to existing path: {:?}",
                                 path.as_cstr()
@@ -372,6 +410,7 @@ pub struct FileDescriptorRegistry {
     allowed_file_paths: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
     allowed_socket_names: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
     allowed_socket_paths: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
+    allowed_peer_socket_paths: ArrayVec<String, DYNAMIC_ALLOW_LIST_SIZE>,
 }
 
 impl FileDescriptorRegistry {
@@ -384,6 +423,7 @@ impl FileDescriptorRegistry {
             allowed_file_paths: ArrayVec::new(),
             allowed_socket_names: ArrayVec::new(),
             allowed_socket_paths: ArrayVec::new(),
+            allowed_peer_socket_paths: ArrayVec::new(),
         };
 
         // Register the stdio file descriptors
@@ -394,10 +434,24 @@ impl FileDescriptorRegistry {
         registry
     }
 
+    /// Reset the registry after spawning a subspecies process.
+    pub fn reset_for_subspecies(&mut self) {
+        self.execute_actions(ForkType::Subspecies);
+
+        self.species.sync_fd_state();
+        // This line needs to come after calling [`sys::android::log_close`],
+        // which is done in [`sync_fd_state`], so that it will open new file
+        // descriptors for logging.
+        info!("Resetting FileDescriptorRegistry for subspecies");
+        // Register FDs opened by the app's preload rountine.
+        self.register_new();
+        self.audit().unwrap();
+    }
+
     /// Queries the Zygote and species abstract socket allow lists
-    fn abstract_socket_is_allowed(&self, name: &str) -> bool {
+    fn bound_abstract_socket_is_allowed(&self, name: &str) -> bool {
         self.allowed_socket_names.contains(&name.to_owned())
-            || self.species.abstract_socket_is_allowed(name)
+            || self.species.bound_abstract_socket_is_allowed(name)
     }
 
     /// Adds a file path to the allow list
@@ -458,10 +512,17 @@ impl FileDescriptorRegistry {
     }
 
     /// Queries the Zygote and species bound socket allow lists
-    fn bound_socket_is_allowed(&self, path: &str) -> bool {
+    fn bound_socket_path_is_allowed(&self, path: &str) -> bool {
         ALLOWED_SOCKET_PATHS.contains(&path)
             || self.allowed_socket_paths.contains(&path.to_owned())
-            || self.species.bound_socket_is_allowed(path)
+            || self.species.bound_socket_path_is_allowed(path)
+    }
+
+    /// Queries the Zygote and species peer socket path allow lists
+    fn peer_socket_path_is_allowed(&self, path: &str) -> bool {
+        ALLOWED_PEER_SOCKET_PATHS.contains(&path)
+            || self.allowed_peer_socket_paths.contains(&path.to_owned())
+            || self.species.peer_socket_path_is_allowed(path)
     }
 
     /// Iterate through the registry and perform all Close,
@@ -470,12 +531,14 @@ impl FileDescriptorRegistry {
     pub fn execute_actions(&mut self, fork_type: ForkType) {
         debug_assert_single_threaded();
 
-        let dev_null_fd = sys::open(DEV_NULL_PATH_C, libc::O_RDWR | libc::O_CLOEXEC).unwrap();
+        let dev_null_fd = sys::open(DEV_NULL_PATH_C, libc::O_RDWR | libc::O_CLOEXEC, None).unwrap();
 
         self.data.retain(|entry| {
             let closed = entry.execute(dev_null_fd, fork_type);
             !closed
         });
+
+        self.species.sync_fd_state();
     }
 
     /// Queries the Zygote and species allowed files lists.
@@ -510,6 +573,8 @@ impl FileDescriptorRegistry {
         for entry in &mut self.data {
             entry.override_and_close();
         }
+
+        self.species.sync_fd_state();
     }
 
     /// Adds a file descriptor to the registry and associates it with the
@@ -566,19 +631,26 @@ impl FileDescriptorRegistry {
 
             let info = FileDescriptorInfo::try_from(fd).unwrap();
             let action = match info {
-                FileDescriptorInfo::AbstractSocket { ref name } => {
-                    if self.abstract_socket_is_allowed(name) {
-                        Action::DupeNull
-                    } else {
-                        panic!("Abstract socket name not found in allow list ({fd}): {name}");
-                    }
+                FileDescriptorInfo::BoundSocket(SocketAddress::Abstract(ref name))
+                    if self.bound_abstract_socket_is_allowed(name) =>
+                {
+                    Action::DupeNull
                 }
-                FileDescriptorInfo::BoundSocket { ref path, .. } => {
-                    if self.bound_socket_is_allowed(path) {
-                        Action::DupeNull
-                    } else {
-                        panic!("Bound socket name not found in allow list ({fd}): {path}");
-                    }
+                FileDescriptorInfo::BoundSocket(SocketAddress::Path(ref path))
+                    if self.bound_socket_path_is_allowed(path) =>
+                {
+                    Action::DupeNull
+                }
+                FileDescriptorInfo::BoundSocket(address) => {
+                    panic!("Bound socket not found in allow list ({fd}): {address}");
+                }
+                FileDescriptorInfo::ConnectedSocket(SocketAddress::Path(ref path))
+                    if self.peer_socket_path_is_allowed(path) =>
+                {
+                    self.species.get_peer_socket_action(path).unwrap_or(Action::DupeNull)
+                }
+                FileDescriptorInfo::ConnectedSocket(address) => {
+                    panic!("Unregistered connected socket found ({fd}): {address}");
                 }
                 FileDescriptorInfo::Fifo => {
                     panic!("Unregistered FIFO fd found: {fd}");
@@ -632,7 +704,7 @@ mod test {
 
     use zygote_sys::{self as sys, create_abstract_socket, create_bound_socket, AsCStr};
 
-    use super::FileDescriptorInfo;
+    use super::{FileDescriptorInfo, SocketAddress};
     use crate::{introspection::get_executable_path, test::manage_test};
 
     #[test]
@@ -670,14 +742,14 @@ mod test {
             assert!(
                 matches!(
                     info,
-                    FileDescriptorInfo::AbstractSocket { name } if name.to_string() == crate::test::SOCKET_NAME_1));
+                    FileDescriptorInfo::BoundSocket(SocketAddress::Abstract(name)) if name.to_string() == crate::test::SOCKET_NAME_1));
 
             // Test BoundSocket
             let bound_socket_fd = create_bound_socket(crate::test::SOCKET_PATH_1, libc::SOCK_DGRAM).unwrap();
             assert!(
                 matches!(
                     FileDescriptorInfo::try_from(bound_socket_fd).unwrap(),
-                    FileDescriptorInfo::BoundSocket { path, .. } if path.to_string() == crate::test::SOCKET_PATH_1));
+                    FileDescriptorInfo::BoundSocket(SocketAddress::Path(path)) if path.to_string() == crate::test::SOCKET_PATH_1));
 
             sys::close(pipe0).unwrap();
             sys::close(pipe1).unwrap();
