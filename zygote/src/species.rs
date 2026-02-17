@@ -20,7 +20,7 @@
 use core::ffi::{c_int, CStr};
 use std::{env, fmt::Debug, str::FromStr};
 
-use anyhow::Result;
+use thiserror::Error;
 
 use crate::file_descriptors;
 use zygote_messages::{SpawnParamsCommon, SpawnPayload, SpawnPayloadParser};
@@ -79,7 +79,7 @@ impl<T: Debug + ?Sized + 'static> AllowListEntry<T> {
 /// A collection of callbacks implemented by Zygote payloads that determine
 /// runtime behaviors such as preloading, process creation, and transfer
 /// of control flow.
-pub trait Species {
+pub trait Species: std::fmt::Debug {
     /// Returns true if a bound abstract socket name is allowed to be registered
     fn bound_abstract_socket_is_allowed(&self, name: &str) -> bool;
 
@@ -108,6 +108,9 @@ pub trait Species {
 
     /// Returns the default action for the given path to a connected socket
     fn get_peer_socket_action(&self, path: &str) -> Option<crate::file_descriptors::Action>;
+
+    /// A callback called when the zygote server starts.
+    fn on_start(&self) {}
 
     /// A callback called when the zygote server in the parent process is ready.
     fn on_server_ready(&self) {}
@@ -255,7 +258,13 @@ where
     }
 }
 
+/// Indicates that the wrong [`ReInitWrapper`] variant was passed to a function
+#[derive(Debug, Error)]
+#[error("Wrong ReInitWrapper variant provided")]
+pub struct WrongWrapperType;
+
 /// Re-initialization data that is gathered and then consumed by species code
+#[derive(Debug)]
 pub enum ReInitWrapper {
     /// Android specific data
     #[cfg(all(target_os = "android", feature = "android-native"))]
@@ -273,10 +282,10 @@ impl ReInitWrapper {
     /// struct
     #[cfg(all(target_os = "android", feature = "android-native"))]
     #[allow(unreachable_patterns)]
-    pub fn as_android_native(&self) -> anyhow::Result<&android_native::ReInitData> {
+    pub fn as_android_native(&self) -> Result<&android_native::ReInitData, WrongWrapperType> {
         match self {
             ReInitWrapper::AndroidNative(data) => Ok(data),
-            _ => Err(anyhow::anyhow!("Invalid re-initialization data type")),
+            _ => Err(WrongWrapperType),
         }
     }
 }
@@ -296,7 +305,7 @@ pub(crate) mod test {
     }
 
     impl TryFrom<&str> for DateFreshness {
-        type Error = anyhow::Error;
+        type Error = chrono::format::ParseError;
 
         fn try_from(value: &str) -> Result<Self, Self::Error> {
             let reviewed_date = chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
@@ -337,7 +346,7 @@ pub(crate) mod test {
 
     #[test]
     fn allow_list_audit() {
-        crate::test::init_logging();
+        zygote_core::init_reporting_for_testing();
 
         assert!(SPECIES_LIST
             .iter()

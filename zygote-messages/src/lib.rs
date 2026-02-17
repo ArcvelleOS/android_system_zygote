@@ -20,14 +20,17 @@ mod inner {
     include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 }
 
-use anyhow::Result;
 use arrayvec::ArrayVec;
 use clap::{Args, Subcommand};
 use itertools::Itertools;
+use thiserror::Error;
 
 use cap::{CapabilityFlags, RawCap};
 use zygote_proc_macros::{MarshalParcel, UnmarshalParcel};
 use zygote_sys as sys;
+
+#[cfg(test)]
+mod test;
 
 /// Default size for GID vectors
 pub const GID_VECTOR_SIZE: usize = 32;
@@ -44,6 +47,26 @@ pub type MessageBuffer = [u8; MESSAGE_BUFFER_SIZE];
 /// The maximum size for buffers holding message arguments.
 #[allow(dead_code)]
 const MESSAGE_ARG_BUFFER_MAX: usize = 32;
+
+/// Possible errors when handling Zygote Messages
+#[derive(Debug, Error)]
+pub enum Error {
+    /// Input was not a properly formatted FlatBuffer
+    #[error("Invalid FlatBuffer")]
+    InvalidFlatBuffer,
+    /// FlatBuffer contained an unknown variant; schemas may be out of sync
+    #[error("Unknown {0} variant: {1}")]
+    UnknownVariant(&'static str, u8),
+}
+
+impl From<flatbuffers::InvalidFlatbuffer> for Error {
+    fn from(_: flatbuffers::InvalidFlatbuffer) -> Self {
+        Error::InvalidFlatBuffer
+    }
+}
+
+/// Result type for error handling
+pub type Result<T> = std::result::Result<T, Error>;
 
 /// A trait for helper structs that can be marshaled into a FlatBuffer
 trait MarshalParcel<'builder> {
@@ -92,10 +115,10 @@ where
 pub struct RLimitData {
     /// Resource ID
     pub resource: sys::rlimit_resource_t,
-    /// The current resource limit
-    pub soft: libc::rlim_t,
     /// The maximum resource limit
     pub hard: libc::rlim_t,
+    /// The current resource limit
+    pub soft: libc::rlim_t,
 }
 
 fn marshal_capability_flags(
@@ -137,8 +160,8 @@ fn unmarshal_rlimits(
         .iter()
         .map(|rlimit| RLimitData {
             resource: rlimit.resource() as _,
-            soft: rlimit.soft() as _,
             hard: rlimit.hard() as _,
+            soft: rlimit.soft() as _,
         })
         .collect()
 }
@@ -332,9 +355,25 @@ impl Message<'_, '_> {
             _ => None,
         }
     }
+
+    /// Return the name of the variant as a static string
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Message::AckResponse => "AckResponse",
+            Message::Exit => "Exit",
+            Message::IdentityQuery => "IdentityQuery",
+            Message::IdentityQueryResponse { .. } => "IdentityQueryResponse",
+            Message::Spawn { .. } => "Spawn",
+            Message::SpawnSubspecies { .. } => "SpawnSubspecies",
+            Message::SpawnResponse { .. } => "SpawnResponse",
+            Message::Stat => "Stat",
+            Message::StatResponse { .. } => "StatResponse",
+        }
+    }
 }
 
 impl ToParcel for Message<'_, '_> {
+    #[tracing::instrument(skip(self))]
     fn to_parcel<'builder>(&self) -> flatbuffers::FlatBufferBuilder<'builder> {
         let mut builder =
             flatbuffers::FlatBufferBuilder::<'builder>::with_capacity(MESSAGE_BUFFER_SIZE);
@@ -737,8 +776,8 @@ impl<'builder, const N: usize> ToPacked<'builder> for ArrayVec<RLimitData, N> {
         let packed_rlimit_data = self.iter().map(|rlimit_data| {
             inner::RLimitData::new(
                 rlimit_data.resource as _,
-                rlimit_data.soft as _,
                 rlimit_data.hard as _,
+                rlimit_data.soft as _,
             )
         });
         builder.create_vector_from_iter(packed_rlimit_data)

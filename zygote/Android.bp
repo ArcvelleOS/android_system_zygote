@@ -13,6 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+package {
+    default_applicable_licenses: ["Android-Apache-2.0"],
+    default_team: "trendy_team_system_performance",
+}
+
 //
 // libzygote
 //
@@ -22,7 +27,6 @@ rust_defaults {
     defaults: ["zygote_defaults"],
     srcs: ["src/lib.rs"],
     rustlibs: [
-        "libanyhow",
         "libarrayvec",
         "libcap_rust",
         "libclap",
@@ -30,11 +34,13 @@ rust_defaults {
         "libitertools",
         "liblibc",
         "liblibloading",
-        "liblogger",
         "liblog_rust",
         "librustutils",
         "libstatic_assertions",
+        "libthiserror",
+        "libtracing",
         "libzerocopy",
+        "libzygote_core",
         "libzygote_sys",
     ],
     target: {
@@ -50,6 +56,7 @@ rust_defaults {
             rustlibs: [
                 "libnative_activity_thread",
                 "libprocessgroup_rust",
+                "libstatslog_native_zygote_rust",
             ],
         },
         host: {
@@ -90,12 +97,13 @@ rust_library {
 rust_defaults {
     name: "zygote_executable_defaults",
     defaults: ["zygote_defaults"],
+    host_supported: true,
     rustlibs: [
         "libanyhow",
         "libclap",
-        "liblogger",
         "liblog_rust",
-        "libzygote",
+        "libtracing",
+        "libzygote_core",
     ],
 }
 
@@ -106,6 +114,7 @@ rust_binary {
         "src/bin/zygote.rs",
     ],
     rustlibs: [
+        "libzygote",
         "libzygote_sys",
     ],
     init_rc: [
@@ -134,9 +143,10 @@ rust_binary {
         "src/bin/zygote_launch.rs",
     ],
     rustlibs: [
+        "libarrayvec",
         "libflatbuffers",
         "liblibc",
-        "liblibloading",
+        "libzygote",
         "libzygote_messages",
     ],
 }
@@ -160,14 +170,8 @@ rust_test_host {
 
 rust_test_host {
     name: "zygote_next_integration_test_fd_no_panic",
-    edition: "2024",
+    defaults: ["zygote_defaults"],
     test_harness: false,
-    cfgs: [
-        "test",
-    ],
-    features: [
-        "test",
-    ],
     srcs: [
         "tests/file_descriptors/calm.rs",
     ],
@@ -178,20 +182,4 @@ rust_test_host {
         "libzygote_sys",
         "libzygote_test",
     ],
-    target: {
-        android: {
-            features: [
-                "android-native",
-                "mock",
-                "test",
-            ],
-        },
-        host: {
-            features: [
-                "libapp",
-                "mock",
-                "test",
-            ],
-        },
-    },
 }
