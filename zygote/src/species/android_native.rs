@@ -182,24 +182,14 @@ impl Species for App {
         sys::android::log_close();
     }
 
-    fn gestate(&self, spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> ! {
+    fn gestate(&self, _spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> ! {
         if let SpawnPayload::AndroidNative {
             start_seq, target_sdk_version, runtime_flags, ..
         } = spawn_payload
         {
             let scope_init =
                 tracing::span!(tracing::Level::TRACE, "AndroidNative::App::gestate").entered();
-
             app_process_init(*target_sdk_version, *runtime_flags);
-
-            if let Some(priority) = spawn_params.priority_final
-                && sys::setpriority(libc::PRIO_PROCESS, 0, priority).is_err()
-            {
-                // EINVAL, EPERM, and ESRCH only apply when setting the
-                // priority of other processes.
-                log::warn!("Insufficient permissions to set priority: {priority}");
-            }
-
             let _scope_init = scope_init.exit();
 
             run_native_activity_thread(*start_seq);
